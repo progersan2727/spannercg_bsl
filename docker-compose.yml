@@ -12,6 +12,7 @@ services:
     environment:
       SPANNERCG_CODEBASE: /codebase
       SPANNERCG_MODE: serve
+      SPANNERCG_NO_WATCHDOG: "1"
       SPANNERCG_MCP_TOOLS: explore,node,callers,impact,list_repos
     volumes:
       - ${SPANNERCG_HOST_CODEBASE:-.}:/codebase

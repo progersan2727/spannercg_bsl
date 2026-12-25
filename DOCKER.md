@@ -104,6 +104,7 @@ Skip indexing on start with `-e SPANNERCG_SKIP_INDEX=1` only when the index is a
 | `SPANNERCG_SKIP_INDEX` | unset | Set to `1` to skip indexing at start |
 | `SPANNERCG_NO_DAEMON` | `1` | Serve in-process; do not spawn a background daemon |
 | `SPANNERCG_NO_WATCH` | `1` | Disable the file watcher (bind mounts, especially on Docker Desktop) |
+| `SPANNERCG_NO_WATCHDOG` | `1` | Leave the index watchdog off. On a bind mount the first index can stay silent for more than 60 seconds before the database file grows. Set to `0` to turn the watchdog back on |
 | `SPANNERCG_MCP_TOOLS` | `explore,node,callers,impact,list_repos` | MCP tools listed to the agent |
 
 Container commands: `serve` (default), `index`, `mcp`, or any `spannercg` CLI argument list.

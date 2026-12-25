@@ -71,6 +71,10 @@ printf '%s\n' "$REPOS" > /tmp/spannercg-local-repos
 # operator explicitly configured a Spanner backend.
 export SPANNERCG_NO_DAEMON="${SPANNERCG_NO_DAEMON:-1}"
 export SPANNERCG_NO_WATCH="${SPANNERCG_NO_WATCH:-1}"
+# Bind mounts, especially Docker Desktop on Windows, can leave the indexer
+# main thread silent for more than the 60s watchdog timeout before the DB
+# file grows. Keep the watchdog off unless the operator turns it back on.
+export SPANNERCG_NO_WATCHDOG="${SPANNERCG_NO_WATCHDOG:-1}"
 
 cloud_requested=0
 if [ "${SPANNERCG_SPANNER_BACKEND:-}" = "cloud" ] || [ -n "${SPANNERCG_SPANNER_INSTANCE:-}" ]; then

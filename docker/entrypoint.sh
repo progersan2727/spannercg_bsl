@@ -142,7 +142,7 @@ case "$MODE" in
     log "  repos:   docker exec <container> spannercg repos"
     log "  query:   docker exec <container> spannercg query <symbol> --path <repo-path>"
     log "  explore: docker exec <container> spannercg explore <question> --path <repo-path> --no-daemon"
-    log "  MCP:     docker run -i --rm -v <host-repo>:/codebase spannercg:local mcp"
+    log "  MCP:     docker exec -i <container> spannercg serve --mcp --no-watch"
     log "No API key is required for this local mode."
     exec sleep infinity
     ;;

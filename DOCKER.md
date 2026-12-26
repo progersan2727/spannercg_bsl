@@ -19,7 +19,7 @@ Replace the host path with the codebase you want indexed. The mount must be writ
 ### Linux / macOS
 
 ```bash
-docker run -d --name spannercg \
+docker run -d --name spannercg --restart unless-stopped \
   -v /absolute/path/to/your-repo:/codebase \
   -e SPANNERCG_CODEBASE=/codebase \
   spannercg:local
@@ -28,7 +28,7 @@ docker run -d --name spannercg \
 ### Windows (PowerShell)
 
 ```powershell
-docker run -d --name spannercg `
+docker run -d --name spannercg --restart unless-stopped `
   -v D:\absolute\path\to\your-repo:/codebase `
   -e SPANNERCG_CODEBASE=/codebase `
   spannercg:local
@@ -39,7 +39,7 @@ The container indexes on start, prints `spannercg status`, and stays up. A later
 Several repositories: mount each folder separately and pass the in-container paths in `SPANNERCG_CODEBASE`, separated by commas. Each folder is its own repository. The MCP name is the folder name.
 
 ```powershell
-docker run -d --name spannercg `
+docker run -d --name spannercg --restart unless-stopped `
   -v D:\absolute\path\to\repo-a:/repos/repo-a `
   -v D:\absolute\path\to\repo-b:/repos/repo-b `
   -e SPANNERCG_CODEBASE=/repos/repo-a,/repos/repo-b `
@@ -74,18 +74,15 @@ docker compose up --build
 
 ### MCP (stdio)
 
-MCP is a stdio server. Keep stdin open (`-i`) and pass `mcp` as the container command:
+MCP is a stdio server. Attach it to the already running named container. Do not start a second container for each editor session:
 
 ```bash
-docker run -i --rm \
-  -v /absolute/path/to/your-repo:/codebase \
-  -e SPANNERCG_CODEBASE=/codebase \
-  spannercg:local mcp
+docker exec -i spannercg spannercg serve --mcp --no-watch
 ```
 
 The image sets `SPANNERCG_MCP_TOOLS=explore,node,callers,impact,list_repos`, so MCP lists `spannercg_explore`, `spannercg_node`, `spannercg_callers`, `spannercg_impact`, and `spannercg_list_repos`. Call `spannercg_list_repos`, then pass `repo` on every query. A single `/codebase` mount is named `codebase`. Cursor setup is in [README.md](README.md).
 
-MCP indexes the mounted repositories when the container starts. A one-shot index is still available:
+The running container indexes the mounted repositories when it starts. A one-shot index is still available:
 
 ```bash
 docker run --rm \

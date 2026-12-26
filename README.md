@@ -98,7 +98,7 @@ docker build -t spannercg:local .
 Linux / macOS:
 
 ```bash
-docker run -d --name spannercg \
+docker run -d --name spannercg --restart unless-stopped \
   -v /absolute/path/to/your-repo:/codebase \
   spannercg:local
 ```
@@ -106,7 +106,7 @@ docker run -d --name spannercg \
 Windows PowerShell:
 
 ```powershell
-docker run -d --name spannercg `
+docker run -d --name spannercg --restart unless-stopped `
   -v D:\absolute\path\to\your-repo:/codebase `
   spannercg:local
 ```
@@ -116,7 +116,7 @@ The mount must be writable. The container uses the local SQLite graph only. On t
 Several repositories: mount each host folder at its own in-container path and list those paths in `SPANNERCG_CODEBASE`, separated by commas. The repository name is the folder name inside the container.
 
 ```powershell
-docker run -d --name spannercg `
+docker run -d --name spannercg --restart unless-stopped `
   -v D:\absolute\path\to\repo-a:/repos/repo-a `
   -v D:\absolute\path\to\repo-b:/repos/repo-b `
   -e SPANNERCG_CODEBASE=/repos/repo-a,/repos/repo-b `
@@ -132,15 +132,15 @@ docker exec spannercg spannercg explore MyProcedure --path /codebase --no-daemon
 docker exec spannercg spannercg status /codebase
 ```
 
-MCP over stdio:
+MCP over stdio, attached to the running named container:
 
 ```bash
-docker run -i --rm -v /absolute/path/to/your-repo:/codebase spannercg:local mcp
+docker exec -i spannercg spannercg serve --mcp --no-watch
 ```
 
 ### Connect MCP to Cursor (Docker)
 
-Build the image first. Cursor starts the container itself over stdio, so do not leave a separate `docker run -d` MCP process. Put this in Cursor MCP settings or in a local `.cursor/mcp.json`:
+Build the image and start the named container first. Cursor then talks to that same container over stdio. Put this in Cursor MCP settings or in a local `.cursor/mcp.json`:
 
 ```json
 {
@@ -149,22 +149,20 @@ Build the image first. Cursor starts the container itself over stdio, so do not 
       "type": "stdio",
       "command": "docker",
       "args": [
-        "run",
+        "exec",
         "-i",
-        "--rm",
-        "-e",
-        "SPANNERCG_MCP_TOOLS=explore,node,callers,impact,list_repos",
-        "-v",
-        "/absolute/path/to/your-repo:/codebase",
-        "spannercg:local",
-        "mcp"
+        "spannercg",
+        "spannercg",
+        "serve",
+        "--mcp",
+        "--no-watch"
       ]
     }
   }
 }
 ```
 
-On Windows use a host path such as `D:\\absolute\\path\\to\\your-repo:/codebase`. The container mounts that tree at `/codebase` and indexes it on start. For several repositories, add one `-v` per folder and set `SPANNERCG_CODEBASE` to the comma-separated in-container paths. MCP then lists `spannercg_list_repos`, and every query tool requires `repo` with one of those names. A single `/codebase` mount is named `codebase`.
+The container must already be running with the codebase mounts. For several repositories, MCP lists `spannercg_list_repos`, and every query tool requires `repo` with one of those names. A single `/codebase` mount is named `codebase`.
 
 Compose:
 

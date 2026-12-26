@@ -9,6 +9,8 @@ services:
   spannercg:
     build: .
     image: spannercg:local
+    container_name: spannercg
+    restart: unless-stopped
     environment:
       SPANNERCG_CODEBASE: /codebase
       SPANNERCG_MODE: serve

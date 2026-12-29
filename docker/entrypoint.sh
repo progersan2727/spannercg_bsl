@@ -66,6 +66,8 @@ fi
 
 export SPANNERCG_LOCAL_REPOS="$REPOS"
 printf '%s\n' "$REPOS" > /tmp/spannercg-local-repos
+export SPANNERCG_INDEX_STATUS_DIR="${SPANNERCG_INDEX_STATUS_DIR:-/tmp/spannercg-index-status}"
+mkdir -p "$SPANNERCG_INDEX_STATUS_DIR"
 
 # Independent local graph: do not look for a host daemon or Omni unless the
 # operator explicitly configured a Spanner backend.
@@ -97,31 +99,88 @@ if [ "${SPANNERCG_SPANNER_BACKEND:-}" = "omni" ]; then
   log "SPANNERCG_SPANNER_BACKEND=omni is set. SpannerCG only accepts a loopback Omni endpoint, and Omni itself binds to loopback, so a host Omni container is not reachable from this image. Default local mode uses SQLite and does not need Omni."
 fi
 
+repo_name() {
+  basename "$1"
+}
+
+write_status() {
+  printf '%s\n' "$2" > "$SPANNERCG_INDEX_STATUS_DIR/$(repo_name "$1")"
+}
+
+prepare_status() {
+  OLDIFS=$IFS
+  IFS=,
+  for repo in $REPOS; do
+    if [ "${SPANNERCG_SKIP_INDEX:-0}" = "1" ]; then
+      if [ -f "$repo/.spannercg/spannercg.db" ]; then
+        write_status "$repo" ready
+      else
+        write_status "$repo" pending
+      fi
+      continue
+    fi
+    decision=$(spannercg index-needed "$repo" || printf 'reindex')
+    case "$decision" in
+      skip) write_status "$repo" ready ;;
+      *)
+        # Keep a complete previous index queryable until this repo's turn.
+        if [ -f "$repo/.spannercg/spannercg.db" ]; then
+          write_status "$repo" ready
+        else
+          write_status "$repo" pending
+        fi
+        ;;
+    esac
+  done
+  IFS=$OLDIFS
+}
+
 index_one() {
   repo="$1"
   if [ "${SPANNERCG_SKIP_INDEX:-0}" = "1" ]; then
     log "Skipping index of $repo (SPANNERCG_SKIP_INDEX=1)."
+    write_status "$repo" ready
     return 0
   fi
-  decision=$(spannercg index-needed "$repo")
+  decision=$(spannercg index-needed "$repo" || printf 'reindex')
   case "$decision" in
     skip)
       log "Already indexed $repo, skipping."
+      write_status "$repo" ready
       ;;
     sync)
       log "Refreshing $repo…"
-      spannercg sync "$repo" --quiet
+      write_status "$repo" indexing
+      if spannercg sync "$repo"; then
+        write_status "$repo" ready
+      else
+        log "Refreshing $repo failed."
+        write_status "$repo" failed
+      fi
       ;;
     reindex)
       log "Reindexing $repo into local SQLite (.spannercg/)…"
-      spannercg index "$repo" --quiet
+      write_status "$repo" indexing
+      if spannercg index "$repo"; then
+        write_status "$repo" ready
+      else
+        log "Reindexing $repo failed."
+        write_status "$repo" failed
+      fi
       ;;
     index)
       log "Indexing $repo into local SQLite (.spannercg/)…"
-      spannercg index "$repo" --quiet
+      write_status "$repo" indexing
+      if spannercg index "$repo"; then
+        write_status "$repo" ready
+      else
+        log "Indexing $repo failed."
+        write_status "$repo" failed
+      fi
       ;;
     *)
-      die "unexpected index-needed result for $repo: $decision"
+      log "unexpected index-needed result for $repo: $decision"
+      write_status "$repo" failed
       ;;
   esac
 }
@@ -133,6 +192,15 @@ index_codebase() {
     index_one "$repo"
   done
   IFS=$OLDIFS
+}
+
+start_background_index() {
+  if [ "${SPANNERCG_SKIP_INDEX:-0}" = "1" ]; then
+    log "Skipping index of mounted repositories (SPANNERCG_SKIP_INDEX=1)."
+    return 0
+  fi
+  # Index in a child process so MCP/CLI can answer while a repo is building.
+  index_codebase &
 }
 
 run_status() {
@@ -150,21 +218,30 @@ first_repo() {
 
 case "$MODE" in
   serve)
-    index_codebase
-    log "SpannerCG is ready for $REPO_COUNT repositor$( [ "$REPO_COUNT" -eq 1 ] && printf 'y' || printf 'ies' ): $REPOS"
+    prepare_status
+    start_background_index
+    log "SpannerCG is accepting queries for $REPO_COUNT repositor$( [ "$REPO_COUNT" -eq 1 ] && printf 'y' || printf 'ies' ): $REPOS"
+    log "Indexing runs in the background. Ready repositories answer immediately."
     log "  repos:   docker exec <container> spannercg repos"
     log "  query:   docker exec <container> spannercg query <symbol> --path <repo-path>"
     log "  explore: docker exec <container> spannercg explore <question> --path <repo-path> --no-daemon"
     log "  MCP:     docker exec -i <container> spannercg serve --mcp --no-watch"
     log "No API key is required for this local mode."
-    exec sleep infinity
+    # Keep the shell as PID 1 so the background indexer is reaped and queries
+    # stay independent of that child process.
+    while true; do
+      sleep 3600 &
+      wait || true
+    done
     ;;
   index)
+    prepare_status
     index_codebase
     run_status
     ;;
   mcp)
-    index_codebase
+    prepare_status
+    start_background_index
     if [ "$REPO_COUNT" -eq 1 ]; then
       exec spannercg serve --mcp --path "$(first_repo)" --no-watch
     fi

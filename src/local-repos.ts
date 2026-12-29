@@ -10,12 +10,17 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { isInitialized } from './directory';
+import {
+  detectLocalRepoStatus,
+  localRepoIsQueryable,
+  type LocalRepoStatus,
+} from './index-status';
 
 export interface LocalRepo {
   name: string;
   path: string;
   indexed: boolean;
+  status: LocalRepoStatus;
 }
 
 const ENV = 'SPANNERCG_LOCAL_REPOS';
@@ -67,7 +72,8 @@ export function listLocalRepos(env: NodeJS.ProcessEnv = process.env): LocalRepo[
       );
     }
     names.set(name, repoPath);
-    repos.push({ name, path: repoPath, indexed: isInitialized(repoPath) });
+    const status = detectLocalRepoStatus(repoPath, name, env);
+    repos.push({ name, path: repoPath, indexed: localRepoIsQueryable(status), status });
   }
   return repos;
 }
@@ -83,11 +89,31 @@ export function resolveLocalRepo(repo: string, env: NodeJS.ProcessEnv = process.
   return matches.length === 1 ? matches[0]! : null;
 }
 
+export function resolveLocalRepoByPath(
+  projectPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): LocalRepo | null {
+  const resolved = path.resolve(projectPath);
+  return listLocalRepos(env).find((item) => item.path === resolved) ?? null;
+}
+
+function statusLabel(status: LocalRepoStatus): string {
+  switch (status) {
+    case 'ready':
+      return 'ready';
+    case 'indexing':
+      return 'indexing';
+    case 'failed':
+      return 'failed';
+    default:
+      return 'pending';
+  }
+}
+
 export function formatLocalRepoList(repos: LocalRepo[]): string {
   if (repos.length === 0) return 'No repositories are mounted.';
   const lines = repos.map((repo) => {
-    const state = repo.indexed ? 'indexed' : 'not indexed';
-    return `- ${repo.name}  ${repo.path}  (${state})`;
+    return `- ${repo.name}  ${repo.path}  (${statusLabel(repo.status)})`;
   });
   return `Mounted repositories (pass \`repo\` to every query tool):\n${lines.join('\n')}`;
 }
@@ -102,4 +128,60 @@ export function localRepoRequiredMessage(repos: LocalRepo[]): string {
 
 export function localRepoUnknownMessage(repo: string, repos: LocalRepo[]): string {
   return `No mounted repository named "${repo}".\n${formatLocalRepoList(repos)}`;
+}
+
+export function localRepoBusyMessage(repo: LocalRepo, repos: LocalRepo[]): string {
+  const ready = repos.filter((item) => item.status === 'ready').map((item) => item.name);
+  const readyLine = ready.length > 0
+    ? `Ready repositories: ${ready.join(', ')}.`
+    : 'No repository is ready to query yet.';
+  if (repo.status === 'indexing') {
+    return (
+      `Repository "${repo.name}" is currently indexing. ` +
+      `Queries to this repository are unavailable until indexing finishes.\n` +
+      `${readyLine}\n` +
+      formatLocalRepoList(repos)
+    );
+  }
+  if (repo.status === 'failed') {
+    return (
+      `Repository "${repo.name}" failed to index. ` +
+      `Queries to this repository are unavailable.\n` +
+      `${readyLine}\n` +
+      formatLocalRepoList(repos)
+    );
+  }
+  return (
+    `Repository "${repo.name}" is pending indexing. ` +
+    `Queries to this repository are unavailable until indexing finishes.\n` +
+    `${readyLine}\n` +
+    formatLocalRepoList(repos)
+  );
+}
+
+/** Status message when this path cannot be queried, or null when it can. */
+export function localIndexBusyMessage(
+  projectPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const resolved = path.resolve(projectPath);
+  if (localReposConfigured(env)) {
+    const repos = listLocalRepos(env);
+    const match = repos.find((item) => item.path === resolved);
+    if (match && match.status !== 'ready') return localRepoBusyMessage(match, repos);
+    if (match) return null;
+  }
+  const name = path.basename(resolved);
+  const status = detectLocalRepoStatus(resolved, name, env);
+  if (status === 'ready') return null;
+  if (status === 'indexing') {
+    return `Repository "${name}" is currently indexing. Queries to this repository are unavailable until indexing finishes.`;
+  }
+  if (status === 'failed') {
+    return `Repository "${name}" failed to index. Queries to this repository are unavailable.`;
+  }
+  if (status === 'pending' && !fs.existsSync(path.join(resolved, '.spannercg', 'spannercg.db'))) {
+    return null;
+  }
+  return `Repository "${name}" is pending indexing. Queries to this repository are unavailable until indexing finishes.`;
 }

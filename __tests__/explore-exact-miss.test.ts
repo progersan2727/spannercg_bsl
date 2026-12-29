@@ -102,6 +102,18 @@ describe('exact miss and scoped attribute lookup', () => {
     expect(text).not.toContain('Exact matches for "Р_ЭтоФилиал": 0');
   });
 
+  it('unscoped exact name reports the function, attribute zero, and synonym hit', async () => {
+    const text = await run('spannercg_explore', { query: 'СокращенноеНаименование' });
+    expect(text).toContain('(precise)');
+    expect(text).toContain('Exact matches for "СокращенноеНаименование": 1');
+    expect(text).toContain('field (attributes): 0');
+    expect(text).toContain('function: 1');
+    expect(text).toContain('СокращенноеНаименование');
+    expect(text).toContain('Synonym matches (not the same name):');
+    expect(text).toContain('Р_СокращенноеНаименование');
+    expect(text).toContain('Синоним: Сокращенное наименование');
+  });
+
   it('kind=attribute does not return a same-named BSL function', async () => {
     const text = await run('spannercg_explore', {
       query: 'СокращенноеНаименование',

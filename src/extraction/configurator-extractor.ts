@@ -14,6 +14,13 @@ import {
   edtRefToMetadata,
 } from './bsl-path';
 import { configuratorSynonym, synonymDocstring } from './metadata-synonym';
+import {
+  collectConfiguratorFormCommands,
+  collectConfiguratorFormItems,
+  formCommandActions,
+  formItemHandlerLinks,
+  formItemQualifiedName,
+} from './form-items';
 
 /**
  * 1C Configurator dump extractor.
@@ -314,6 +321,7 @@ export class ConfiguratorFormExtractor {
 
     this.extractHandlers(formNode);
     this.extractCommandHandlers(formNode);
+    this.extractItems(formNode);
 
     return {
       nodes: this.nodes,
@@ -322,6 +330,49 @@ export class ConfiguratorFormExtractor {
       errors: [],
       durationMs: Date.now() - startTime,
     };
+  }
+
+  private extractItems(formNode: Node): void {
+    const items = collectConfiguratorFormItems(this.source);
+    const itemNodes = new Map<string, Node>();
+    for (const item of items) {
+      const node = this.createNode(
+        'field',
+        item.name,
+        formItemQualifiedName(formNode.qualifiedName, item.name),
+        item.line,
+        item.line
+      );
+      node.signature = item.itemType;
+      this.edges.push({ source: formNode.id, target: node.id, kind: 'contains' });
+      itemNodes.set(item.name, node);
+    }
+    this.linkItemHandlers(formNode, items, itemNodes);
+  }
+
+  private linkItemHandlers(
+    formNode: Node,
+    items: ReturnType<typeof collectConfiguratorFormItems>,
+    itemNodes: Map<string, Node>
+  ): void {
+    const handlers = new Map<string, Node>();
+    for (const node of this.nodes) {
+      if (node.kind !== 'function') continue;
+      if (!node.qualifiedName.startsWith(`${formNode.qualifiedName}::`)) continue;
+      if (!handlers.has(node.name)) handlers.set(node.name, node);
+    }
+    const actions = formCommandActions(collectConfiguratorFormCommands(this.source));
+    for (const link of formItemHandlerLinks(items, actions)) {
+      const item = itemNodes.get(link.itemName);
+      const handler = handlers.get(link.handlerName);
+      if (!item || !handler) continue;
+      this.edges.push({
+        source: item.id,
+        target: handler.id,
+        kind: 'calls',
+        line: link.line,
+      });
+    }
   }
 
   private extractHandlers(formNode: Node): void {
@@ -349,7 +400,7 @@ export class ConfiguratorFormExtractor {
     this.unresolvedReferences.push({
       fromNodeId: node.id,
       referenceName: qualified,
-      referenceKind: 'references',
+      referenceKind: 'calls',
       line,
       column: 0,
       filePath: this.filePath,

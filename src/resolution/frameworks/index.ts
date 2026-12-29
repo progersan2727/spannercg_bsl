@@ -37,6 +37,7 @@ import { expoModulesResolver } from './expo-modules';
 import { fabricViewResolver } from './fabric';
 import { cicsResolver } from './cics';
 import { terraformResolver } from './terraform';
+import { onecFormResolver } from './onec-form';
 
 /**
  * All registered framework resolvers
@@ -84,6 +85,8 @@ const FRAMEWORK_RESOLVERS: FrameworkResolver[] = [
   cicsResolver,
   // Terraform / OpenTofu — disambiguate var/local/module/resource refs to same-dir module
   terraformResolver,
+  // 1C form handlers → sibling Module.bsl procedures of the same qualified name
+  onecFormResolver,
 ];
 
 /**
@@ -160,3 +163,4 @@ export { swiftObjcBridgeResolver } from './swift-objc';
 export { reactNativeBridgeResolver } from './react-native';
 export { expoModulesResolver } from './expo-modules';
 export { fabricViewResolver } from './fabric';
+export { onecFormResolver } from './onec-form';

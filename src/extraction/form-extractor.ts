@@ -9,12 +9,19 @@
 import { Edge, ExtractionResult, Node, UnresolvedReference } from '../types';
 import { generateNodeId } from './tree-sitter-helpers';
 import { describeForm } from './bsl-path';
+import {
+  collectEdtFormCommands,
+  collectEdtFormItems,
+  formCommandActions,
+  formItemHandlerLinks,
+  formItemQualifiedName,
+} from './form-items';
 
 /**
  * EDT form extractor for `Form.form`.
  *
- * Emits the form node plus event and command handlers, then links each
- * handler name to the procedure in the sibling `Module.bsl`.
+ * Emits the form node, named form items, and event/command handlers, then
+ * links each handler name to the procedure in the sibling `Module.bsl`.
  */
 export class FormExtractor {
   private filePath: string;
@@ -37,6 +44,7 @@ export class FormExtractor {
 
     this.extractHandlers(formNode);
     this.extractCommandHandlers(formNode);
+    this.extractItems(formNode);
 
     return {
       nodes: this.nodes,
@@ -113,6 +121,49 @@ export class FormExtractor {
     }
   }
 
+  private extractItems(formNode: Node): void {
+    const items = collectEdtFormItems(this.source);
+    const itemNodes = new Map<string, Node>();
+    for (const item of items) {
+      const node = this.createNode(
+        'field',
+        item.name,
+        formItemQualifiedName(formNode.qualifiedName, item.name),
+        item.line,
+        item.line
+      );
+      node.signature = item.itemType;
+      this.edges.push({ source: formNode.id, target: node.id, kind: 'contains' });
+      itemNodes.set(item.name, node);
+    }
+    this.linkItemHandlers(formNode, items, itemNodes);
+  }
+
+  private linkItemHandlers(
+    formNode: Node,
+    items: ReturnType<typeof collectEdtFormItems>,
+    itemNodes: Map<string, Node>
+  ): void {
+    const handlers = new Map<string, Node>();
+    for (const node of this.nodes) {
+      if (node.kind !== 'function') continue;
+      if (!node.qualifiedName.startsWith(`${formNode.qualifiedName}::`)) continue;
+      if (!handlers.has(node.name)) handlers.set(node.name, node);
+    }
+    const actions = formCommandActions(collectEdtFormCommands(this.source));
+    for (const link of formItemHandlerLinks(items, actions)) {
+      const item = itemNodes.get(link.itemName);
+      const handler = handlers.get(link.handlerName);
+      if (!item || !handler) continue;
+      this.edges.push({
+        source: item.id,
+        target: handler.id,
+        kind: 'calls',
+        line: link.line,
+      });
+    }
+  }
+
   private addHandler(formNode: Node, handlerName: string, eventName: string, line: number): void {
     if (!handlerName) return;
     const qualified = `${formNode.qualifiedName}::${handlerName}`;
@@ -122,7 +173,7 @@ export class FormExtractor {
     this.unresolvedReferences.push({
       fromNodeId: node.id,
       referenceName: qualified,
-      referenceKind: 'references',
+      referenceKind: 'calls',
       line,
       column: 0,
       filePath: this.filePath,

@@ -41,7 +41,7 @@ import {
   type WorktreeIndexMismatch,
 } from '../sync/worktree';
 import type { PendingFile } from '../sync';
-import type { Node, Edge, SearchResult, Subgraph, NodeKind } from '../types';
+import type { Node, Edge, SearchResult, Subgraph, NodeKind, FileRecord } from '../types';
 import { isTestFile, normalizeNameToken } from '../search/query-utils';
 import { existsSync } from 'fs';
 import { clamp, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } from '../utils';
@@ -50,14 +50,22 @@ import { scanDynamicDispatch } from './dynamic-boundaries';
 import { createSourceProvider, type SourceProvider } from './source-provider';
 import {
   applySymbolScope,
+  extractSynonym,
+  formatExactCensus,
   formatExactMiss,
+  formatSynonymMatches,
+  nodeMatchesFile,
   parseExploreScope,
   parseKindFilter,
+  spacePascalCase,
+  synonymMatchesQuery,
   type SymbolScope,
 } from './symbol-scope';
 import {
   formatLocalRepoList,
   listLocalRepos,
+  localIndexBusyMessage,
+  localRepoBusyMessage,
   localRepoRequiredMessage,
   localRepoUnknownMessage,
   localReposConfigured,
@@ -200,7 +208,7 @@ export function normalizeQuerySpelling(query: string): string {
 export type ExploreMode = 'auto' | 'precise' | 'full';
 
 const EXPLORE_FILE_EXT =
-  /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl|bsl|os|osl|mdo|form|sdbl)$/i;
+  /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl|bsl|os|osl|mdo|form|sdbl|xml)$/i;
 
 const EXPLORE_SYMBOL_QUERY =
   /^[\p{L}_$][\p{L}\p{N}_$]*(?:(?:\.|::)[\p{L}_$][\p{L}\p{N}_$]*)*$/u;
@@ -225,6 +233,19 @@ export function singleSymbolExploreQuery(query: string): string | null {
   if (EXPLORE_FILE_EXT.test(trimmed)) return null;
   if (!EXPLORE_SYMBOL_QUERY.test(trimmed)) return null;
   return trimmed;
+}
+
+/**
+ * A query that names one indexed file and nothing else: a path, or a
+ * basename with a known source extension. Explore answers these from the
+ * file index instead of the dump-wide FTS survey.
+ */
+export function singleFileExploreQuery(query: string): string | null {
+  const trimmed = query.trim().replace(/^["'`]+|["'`]+$/g, '');
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (trimmed.includes('/') || trimmed.includes('\\')) return trimmed;
+  if (EXPLORE_FILE_EXT.test(trimmed)) return trimmed;
+  return null;
 }
 
 /**
@@ -794,7 +815,7 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'spannercg_explore',
-    description: 'PRIMARY TOOL — call FIRST for almost any question OR before an edit: how does X work, architecture, a bug, where/what is X, surveying an area, or the symbols you are about to change. Default mode=auto: a single exact symbol name returns a compact precise answer (that definition, callers, impact, blast radius); a natural-language question, several names, or a file path returns the full survey with verbatim source grouped by file. Pass mode=full to force the survey, or mode=precise to force the compact named-symbol answer. For a metadata attribute, pass kind=attribute (or kind=field) and file=Catalogs/Name.xml, or query `kind:attribute path:Catalogs/Name.xml AttrName`. A missing exact name returns 0 matches instead of similarly spelled symbols. Treat returned source as already Read.',
+    description: 'PRIMARY TOOL — call FIRST for almost any question OR before an edit: how does X work, architecture, a bug, where/what is X, surveying an area, or the symbols you are about to change. Default mode=auto: a single exact symbol name returns a compact precise answer (that definition, callers, impact, blast radius); a lone file path or basename returns that file\'s symbol map and dependents; a natural-language question or several names returns the full survey with verbatim source grouped by file. Pass mode=full to force the survey for a symbol or question; a lone file path still returns the cheap file map. Pass mode=precise to force the compact named-symbol answer. For a metadata attribute, pass kind=attribute (or kind=field) and file=Catalogs/Name.xml, or query `kind:attribute path:Catalogs/Name.xml AttrName`. A missing exact name returns 0 matches instead of similarly spelled symbols. Treat returned source as already Read.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -809,7 +830,7 @@ export const tools: ToolDefinition[] = [
         },
         mode: {
           type: 'string',
-          description: 'Response shape. auto (default): precise for one exact symbol name, full otherwise. precise: compact definition + callers + impact. full: the original multi-file survey.',
+          description: 'Response shape. auto (default): precise for one exact symbol name, file map for a lone path, full otherwise. precise: compact definition + callers + impact, or the file map for a lone path. full: the original multi-file survey, except a lone file path still returns the cheap file map.',
           enum: ['auto', 'precise', 'full'],
           default: 'auto',
         },
@@ -930,7 +951,7 @@ function withLocalRepoSurface(defs: ToolDefinition[]): ToolDefinition[] {
     if (tool.name === 'spannercg_list_repos') {
       return {
         ...tool,
-        description: 'List the repositories mounted in this server. Call this first, then pass one returned name as `repo` to every query tool.',
+        description: 'List the repositories mounted in this server, with ready, indexing, or pending status. Call this first, then pass one returned name as `repo` to every query tool. Ready repositories answer while another repository is indexing.',
         inputSchema: { type: 'object', properties: {} },
       };
     }
@@ -1003,6 +1024,9 @@ function spannerOutageGuidance(err: { message: string; grpcCode?: number }): str
 export class ToolHandler {
   // Cache of opened SpannerCG instances for cross-project queries
   private projectCache: Map<string, CodeGraph> = new Map();
+  // Coalesce concurrent first opens of the same root so two in-flight tool
+  // calls share one connection instead of racing two DatabaseConnection.open.
+  private projectOpening: Map<string, Promise<CodeGraph>> = new Map();
   // The directory the server last searched for a default project. Surfaced in
   // the "not initialized" error so users can see why detection missed.
   private defaultProjectHint: string | null = null;
@@ -1297,25 +1321,41 @@ export class ToolHandler {
     // Cache the open DB connection by RESOLVED ROOT only — never by the input
     // path. One key per instance means closeAll() closes each exactly once, and
     // a changed resolution maps to a different entry instead of a stale hit.
+    const busy = localIndexBusyMessage(resolvedRoot);
+    if (busy) throw new NotIndexedError(busy);
+
     const cached = this.projectCache.get(resolvedRoot);
     if (cached) return this.freshen(cached);
 
-    let cg;
-    try {
-      cg = await loadCodeGraph().openForQueries(resolvedRoot);
-    } catch (err) {
-      // Engineer-attach resolution failures (repo not onboarded, registry
-      // unreachable) are EXPECTED states — success-shaped guidance, never a
-      // malfunction (the NotIndexedError abandonment doctrine).
-      // name-match too: the lazy CodeGraph require can load a second copy of
-      // the resolver module (test transforms), which breaks instanceof.
-      if (err instanceof AttachResolutionError || (err instanceof Error && err.name === 'AttachResolutionError')) {
-        throw new NotIndexedError(err.message);
+    const inflight = this.projectOpening.get(resolvedRoot);
+    if (inflight) return inflight;
+
+    const opening = (async () => {
+      let cg;
+      try {
+        cg = await loadCodeGraph().openForQueries(resolvedRoot);
+      } catch (err) {
+        // Engineer-attach resolution failures (repo not onboarded, registry
+        // unreachable) are EXPECTED states — success-shaped guidance, never a
+        // malfunction (the NotIndexedError abandonment doctrine).
+        // name-match too: the lazy CodeGraph require can load a second copy of
+        // the resolver module (test transforms), which breaks instanceof.
+        if (err instanceof AttachResolutionError || (err instanceof Error && err.name === 'AttachResolutionError')) {
+          throw new NotIndexedError(err.message);
+        }
+        throw err;
       }
-      throw err;
+      this.projectCache.set(resolvedRoot, cg);
+      return cg;
+    })();
+    this.projectOpening.set(resolvedRoot, opening);
+    try {
+      return await opening;
+    } finally {
+      if (this.projectOpening.get(resolvedRoot) === opening) {
+        this.projectOpening.delete(resolvedRoot);
+      }
     }
-    this.projectCache.set(resolvedRoot, cg);
-    return cg;
   }
 
   /** Give the handler a cross-repo router (E3 / task #54). Called by the engine
@@ -1432,6 +1472,7 @@ export class ToolHandler {
       cg.close();
     }
     this.projectCache.clear();
+    this.projectOpening.clear();
     this.worktreeMismatchCache.clear();
     // Dispose cross-repo handles too (E3 / task #54) — each holds a Spanner
     // connection; leaving them open leaks on daemon shutdown.
@@ -1893,12 +1934,8 @@ export class ToolHandler {
     if (!repo) return { result: this.textResult(localRepoRequiredMessage(repos)) };
     const resolved = resolveLocalRepo(repo);
     if (!resolved) return { result: this.textResult(localRepoUnknownMessage(repo, repos)) };
-    if (!resolved.indexed) {
-      return {
-        result: this.textResult(
-          `Repository "${resolved.name}" is mounted at ${resolved.path} but is not indexed yet. The container indexes mounted repositories on start.`,
-        ),
-      };
+    if (resolved.status !== 'ready') {
+      return { result: this.textResult(localRepoBusyMessage(resolved, repos)) };
     }
     const next: Record<string, unknown> = { ...args, projectPath: resolved.path };
     delete next.repo;
@@ -1975,7 +2012,9 @@ export class ToolHandler {
    * (filePath, qualifiedName), so same-file overloads stay together while
    * unrelated same-named classes across a monorepo's apps (#764: one
    * `UserService` per NestJS app) are kept apart. Optionally narrowed by a
-   * `file` path/suffix first.
+   * `file` hint using the same path match as node/explore (`nodeMatchesFile`).
+   * A provided hint that matches nothing yields empty groups and
+   * `filteredOut` — callers must not fall back to every namesake.
    */
   private groupDefinitions(
     nodes: Node[],
@@ -1984,14 +2023,13 @@ export class ToolHandler {
     let pool = nodes;
     let filteredOut = false;
     if (fileFilter) {
-      const wanted = fileFilter.replace(/^\.\//, '');
-      const narrowed = pool.filter(
-        (n) => n.filePath === wanted || n.filePath.endsWith(wanted) || n.filePath.endsWith(`/${wanted}`)
-      );
+      const wanted = fileFilter.replace(/\\/g, '/').replace(/^\.\//, '');
+      const narrowed = pool.filter((n) => nodeMatchesFile(n.filePath, wanted));
       if (narrowed.length > 0) {
         pool = narrowed;
       } else {
         filteredOut = true;
+        pool = [];
       }
     }
     const byDef = new Map<string, Node[]>();
@@ -2002,6 +2040,33 @@ export class ToolHandler {
       else byDef.set(key, [n]);
     }
     return { groups: [...byDef.values()], filteredOut };
+  }
+
+  /** Optional `file` argument: trim, ignore blanks. */
+  private parseFileFilter(args: Record<string, unknown>): string | undefined {
+    return typeof args.file === 'string' && args.file.trim() ? args.file.trim() : undefined;
+  }
+
+  /**
+   * Scoped miss when `file` was given but no definition lives in a matching
+   * path. Lists other namesake locations briefly so the agent can retry.
+   */
+  private formatScopedFileMiss(symbol: string, fileFilter: string, nodes: Node[]): string {
+    const lines = [`No definition of "${symbol}" matches file "${fileFilter}".`];
+    const others = nodes.filter((n) => n.kind !== 'file' && n.kind !== 'import' && n.kind !== 'export');
+    if (others.length > 0) {
+      lines.push('', 'Same name in other files:');
+      const seen = new Set<string>();
+      for (const node of others) {
+        const key = `${node.filePath}|${node.qualifiedName}|${node.startLine}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const line = node.startLine ? `:${node.startLine}` : '';
+        lines.push(`- \`${node.name}\` (${node.kind}) — ${node.filePath}${line}`);
+        if (seen.size >= 12) break;
+      }
+    }
+    return lines.join('\n');
   }
 
   /** Section heading for one distinct definition in grouped output. */
@@ -2020,7 +2085,7 @@ export class ToolHandler {
 
     const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
     const limit = clamp((args.limit as number) || 20, 1, 100);
-    const fileFilter = typeof args.file === 'string' ? args.file : undefined;
+    const fileFilter = this.parseFileFilter(args);
 
     const allMatches = await this.findAllSymbols(cg, symbol);
     if (allMatches.nodes.length === 0) {
@@ -2028,9 +2093,9 @@ export class ToolHandler {
     }
 
     const { groups, filteredOut } = this.groupDefinitions(allMatches.nodes, fileFilter);
-    const filterNote = filteredOut
-      ? `\n\n> **Note:** no definition of "${symbol}" matches file "${fileFilter}" — showing all definitions instead.`
-      : '';
+    if (filteredOut) {
+      return this.textResult(this.formatScopedFileMiss(symbol, fileFilter!, allMatches.nodes));
+    }
 
     const collect = async (defNodes: Node[]) => {
       const seen = new Set<string>();
@@ -2053,12 +2118,13 @@ export class ToolHandler {
     if (groups.length === 1) {
       const { callers, labels } = await collect(groups[0]!);
       if (callers.length === 0) {
-        return this.textResult(`No callers found for "${symbol}"${allMatches.note}${filterNote}`);
+        const note = fileFilter ? '' : allMatches.note;
+        return this.textResult(`No callers found for "${symbol}"${note}`);
       }
       // A successful `file` narrowing makes the multi-symbol aggregation note
       // stale — suppress it.
-      const note = fileFilter && !filteredOut ? '' : allMatches.note;
-      const formatted = this.formatNodeList(callers.slice(0, limit), `Callers of ${symbol}`, labels) + note + filterNote;
+      const note = fileFilter ? '' : allMatches.note;
+      const formatted = this.formatNodeList(callers.slice(0, limit), `Callers of ${symbol}`, labels) + note;
       return this.textResult(this.truncateOutput(formatted));
     }
 
@@ -2081,7 +2147,7 @@ export class ToolHandler {
         lines.push(`- ${node.name} (${node.kind}) - ${node.filePath}${location}${label ? ` — via ${label}` : ''}`);
       }
     }
-    return this.textResult(this.truncateOutput(lines.join('\n') + filterNote));
+    return this.textResult(this.truncateOutput(lines.join('\n')));
   }
 
   /**
@@ -2093,7 +2159,7 @@ export class ToolHandler {
 
     const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
     const limit = clamp((args.limit as number) || 20, 1, 100);
-    const fileFilter = typeof args.file === 'string' ? args.file : undefined;
+    const fileFilter = this.parseFileFilter(args);
 
     const allMatches = await this.findAllSymbols(cg, symbol);
     if (allMatches.nodes.length === 0) {
@@ -2101,9 +2167,9 @@ export class ToolHandler {
     }
 
     const { groups, filteredOut } = this.groupDefinitions(allMatches.nodes, fileFilter);
-    const filterNote = filteredOut
-      ? `\n\n> **Note:** no definition of "${symbol}" matches file "${fileFilter}" — showing all definitions instead.`
-      : '';
+    if (filteredOut) {
+      return this.textResult(this.formatScopedFileMiss(symbol, fileFilter!, allMatches.nodes));
+    }
 
     const collect = async (defNodes: Node[]) => {
       const seen = new Set<string>();
@@ -2125,12 +2191,13 @@ export class ToolHandler {
     if (groups.length === 1) {
       const { callees, labels } = await collect(groups[0]!);
       if (callees.length === 0) {
-        return this.textResult(`No callees found for "${symbol}"${allMatches.note}${filterNote}`);
+        const note = fileFilter ? '' : allMatches.note;
+        return this.textResult(`No callees found for "${symbol}"${note}`);
       }
       // A successful `file` narrowing makes the multi-symbol aggregation note
       // stale — suppress it.
-      const note = fileFilter && !filteredOut ? '' : allMatches.note;
-      const formatted = this.formatNodeList(callees.slice(0, limit), `Callees of ${symbol}`, labels) + note + filterNote;
+      const note = fileFilter ? '' : allMatches.note;
+      const formatted = this.formatNodeList(callees.slice(0, limit), `Callees of ${symbol}`, labels) + note;
       return this.textResult(this.truncateOutput(formatted));
     }
 
@@ -2151,7 +2218,7 @@ export class ToolHandler {
         lines.push(`- ${node.name} (${node.kind}) - ${node.filePath}${location}${label ? ` — via ${label}` : ''}`);
       }
     }
-    return this.textResult(this.truncateOutput(lines.join('\n') + filterNote));
+    return this.textResult(this.truncateOutput(lines.join('\n')));
   }
 
   /**
@@ -2163,7 +2230,7 @@ export class ToolHandler {
 
     const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
     const depth = clamp((args.depth as number) || 2, 1, 10);
-    const fileFilter = typeof args.file === 'string' ? args.file : undefined;
+    const fileFilter = this.parseFileFilter(args);
 
     const allMatches = await this.findAllSymbols(cg, symbol);
     if (allMatches.nodes.length === 0) {
@@ -2171,9 +2238,9 @@ export class ToolHandler {
     }
 
     const { groups, filteredOut } = this.groupDefinitions(allMatches.nodes, fileFilter);
-    const filterNote = filteredOut
-      ? `\n\n> **Note:** no definition of "${symbol}" matches file "${fileFilter}" — showing all definitions instead.`
-      : '';
+    if (filteredOut) {
+      return this.textResult(this.formatScopedFileMiss(symbol, fileFilter!, allMatches.nodes));
+    }
 
     const impactOf = async (defNodes: Node[]) => {
       const mergedNodes = new Map<string, Node>();
@@ -2197,7 +2264,7 @@ export class ToolHandler {
 
     // Single definition (or same-file overloads): the familiar merged report.
     if (groups.length === 1) {
-      const formatted = this.formatImpact(symbol, await impactOf(groups[0]!)) + (fileFilter && !filteredOut ? "" : allMatches.note) + filterNote;
+      const formatted = this.formatImpact(symbol, await impactOf(groups[0]!)) + (fileFilter ? "" : allMatches.note);
       return this.textResult(this.truncateOutput(formatted));
     }
 
@@ -2215,7 +2282,7 @@ export class ToolHandler {
         this.formatImpact(`${head.qualifiedName} (${head.filePath}${line})`, await impactOf(group))
       );
     }
-    return this.textResult(this.truncateOutput(sections.join('\n') + filterNote));
+    return this.textResult(this.truncateOutput(sections.join('\n')));
   }
 
   /**
@@ -3182,7 +3249,36 @@ export class ToolHandler {
         similar = [];
       }
     }
-    return formatExactMiss({ symbol, scope, unscoped, similar, tool });
+    const synonyms = await this.findSynonymMatches(cg, symbol, unscoped);
+    return formatExactMiss({ symbol, scope, unscoped, similar, synonyms, tool });
+  }
+
+  /**
+   * 1C metadata attributes whose synonym folds to the query.
+   * `СокращенноеНаименование` matches synonym `Сокращенное наименование`.
+   */
+  private async findSynonymMatches(cg: CodeGraph, symbol: string, exclude: Node[]): Promise<Node[]> {
+    const excludeIds = new Set(exclude.map((n) => n.id));
+    const queries = [...new Set([symbol, spacePascalCase(symbol)].filter((q) => q.length > 0))];
+    const seen = new Set<string>();
+    const out: Node[] = [];
+    for (const query of queries) {
+      let hits: Array<{ node: Node }> = [];
+      try {
+        hits = await cg.searchNodes(query, { kinds: ['field'], limit: 30 });
+      } catch {
+        hits = [];
+      }
+      for (const hit of hits) {
+        const node = hit.node;
+        if (excludeIds.has(node.id) || seen.has(node.id) || node.name === symbol) continue;
+        const synonym = extractSynonym(node.docstring);
+        if (!synonym || !synonymMatchesQuery(synonym, symbol)) continue;
+        seen.add(node.id);
+        out.push(node);
+      }
+    }
+    return out;
   }
 
   /**
@@ -3249,11 +3345,17 @@ export class ToolHandler {
     const sections: string[] = [
       `**Exploration: ${symbol}** (precise)`,
       '',
+      formatExactCensus(symbol, matches, scope),
+      '',
     ];
 
     for (const node of shown) {
       sections.push(await this.renderNodeSection(cg, src, node, true), '');
     }
+
+    const synonyms = await this.findSynonymMatches(cg, symbol, unscoped);
+    const synonymBlock = formatSynonymMatches(synonyms);
+    if (synonymBlock) sections.push(synonymBlock, '');
     if (omitted.length > 0) {
       sections.push(
         `**Other definitions named "${symbol}"**`,
@@ -3315,7 +3417,8 @@ export class ToolHandler {
    * `getExploreOutputBudget` — see #185 for why a fixed 35k cap was a
    * tax on small projects while earning its keep on large ones.
    * A single exact symbol name takes the compact precise path instead
-   * (`mode=auto`, the default).
+   * (`mode=auto`, the default). A lone file path takes the cheap file
+   * symbol map instead of the FTS survey.
    */
   private async handleExplore(args: Record<string, unknown>): Promise<ToolResult> {
     const rawQuery = this.validateString(args.query, 'query');
@@ -3333,10 +3436,20 @@ export class ToolHandler {
     // as-built content otherwise, with per-call memoisation.
     const src = createSourceProvider(cg);
 
+    // A lone file path / basename is answered from the file index. The FTS
+    // survey splits `Catalogs/.../Form.xml` into `Forms`, `Form`, `xml` and
+    // then walks a 45k-file 1C dump until the MCP client times out.
+    const requestedMode = parseExploreMode(args.mode);
+    const fileQuery =
+      singleFileExploreQuery(scope.text) ??
+      (!scope.text && scope.file ? scope.file : null);
+    if (fileQuery) {
+      return this.handleFileView(cg, src, fileQuery, { symbolsOnly: true });
+    }
+
     // Auto/precise: a single exact name skips the FTS survey. That survey
     // splits 1C PascalCase names into common words (`Результат`, `структур`)
     // and then dumps neighboring procedures from the same god-file module.
-    const requestedMode = parseExploreMode(args.mode);
     if (requestedMode !== 'full') {
       const precise = await this.tryPreciseExplore(cg, src, query, requestedMode, scope);
       if (precise) return precise;
@@ -4954,30 +5067,36 @@ export class ToolHandler {
     opts: { offset?: number; limit?: number; symbolsOnly?: boolean } = {},
   ): Promise<ToolResult> {
     const normalize = (p: string) => p.replace(/\\/g, '/').replace(/^(?:\.?\/+)+/, '').replace(/\/+$/, '');
-    const wantLower = normalize(fileArg).toLowerCase();
-    const allFiles = await cg.getFiles();
-    if (allFiles.length === 0) return this.textResult('No files indexed. Run `spannercg index` first.');
+    const want = normalize(fileArg);
+    const wantLower = want.toLowerCase();
+    // Exact path hit: one index lookup, no 45k-file scan.
+    let resolved = (await cg.getFile(want).catch(() => null))
+      ?? (want !== fileArg ? await cg.getFile(fileArg).catch(() => null) : null);
+    let candidates: FileRecord[] = [];
+    if (!resolved) {
+      const allFiles = await cg.getFiles();
+      if (allFiles.length === 0) return this.textResult('No files indexed. Run `spannercg index` first.');
 
-    let resolved = allFiles.find((f) => f.path.toLowerCase() === wantLower);
-    let candidates: typeof allFiles = [];
-    if (!resolved) {
-      candidates = allFiles.filter((f) => f.path.toLowerCase().endsWith('/' + wantLower));
-      if (candidates.length === 1) resolved = candidates[0];
-    }
-    if (!resolved && candidates.length === 0) {
-      candidates = allFiles.filter((f) => f.path.toLowerCase().includes(wantLower));
-      if (candidates.length === 1) resolved = candidates[0];
-    }
-    if (!resolved && candidates.length > 1) {
-      return this.textResult(
-        [`"${fileArg}" matches ${candidates.length} indexed files — pass a longer path:`, '',
-          ...candidates.slice(0, 25).map((f) => `- ${f.path}`)].join('\n'),
-      );
-    }
-    if (!resolved) {
-      return this.textResult(
-        `No indexed file matches "${fileArg}". SpannerCG indexes source files; configs/docs it doesn't parse won't appear — Read those directly.`,
-      );
+      resolved = allFiles.find((f) => f.path.toLowerCase() === wantLower) ?? null;
+      if (!resolved) {
+        candidates = allFiles.filter((f) => f.path.toLowerCase().endsWith('/' + wantLower));
+        if (candidates.length === 1) resolved = candidates[0]!;
+      }
+      if (!resolved && candidates.length === 0) {
+        candidates = allFiles.filter((f) => f.path.toLowerCase().includes(wantLower));
+        if (candidates.length === 1) resolved = candidates[0]!;
+      }
+      if (!resolved && candidates.length > 1) {
+        return this.textResult(
+          [`"${fileArg}" matches ${candidates.length} indexed files — pass a longer path:`, '',
+            ...candidates.slice(0, 25).map((f) => `- ${f.path}`)].join('\n'),
+        );
+      }
+      if (!resolved) {
+        return this.textResult(
+          `No indexed file matches "${fileArg}". SpannerCG indexes source files; configs/docs it doesn't parse won't appear — Read those directly.`,
+        );
+      }
     }
 
     const filePath = resolved.path;
@@ -4996,7 +5115,8 @@ export class ToolHandler {
       const lines: string[] = [heading];
       for (const n of nodes.slice(0, limit)) {
         const sig = n.signature ? ` ${n.signature.replace(/\s+/g, ' ').trim()}` : '';
-        lines.push(`- \`${n.name}\` (${n.kind})${sig} — :${n.startLine}`);
+        const label = n.qualifiedName && n.qualifiedName !== n.name ? n.qualifiedName : n.name;
+        lines.push(`- \`${label}\` (${n.kind})${sig} — :${n.startLine}`);
       }
       if (nodes.length > limit) lines.push(`- … +${nodes.length - limit} more`);
       return lines;
@@ -5699,6 +5819,15 @@ export class ToolHandler {
         return { nodes, note: '' };
       }
     }
+
+    // Exact name index first. A catalog attribute such as
+    // `Р_СокращенноеНаименование` is one `getNodesByName` hit; the FTS /
+    // LIKE / fuzzy pipeline on a large dump is what timed callers out.
+    const exactNamed = await this.lookupExactNamedSymbols(cg, symbol);
+    if (exactNamed.length > 0) {
+      return this.rankExactNamedNodes(symbol, exactNamed);
+    }
+
     let results = await cg.searchNodes(symbol, { limit: 50 });
 
     // Mirror the fallback in `findSymbol` for qualified queries — FTS
@@ -5734,6 +5863,44 @@ export class ToolHandler {
     );
     const note = `\n\n> **Note:** Aggregated results across ${ranked.length} symbols named "${symbol}": ${locations.join(', ')}`;
     return { nodes: ranked.map(r => r.node), note };
+  }
+
+  /**
+   * Direct name-index lookup for callers/callees/impact. Never falls back
+   * to FTS: a miss returns [] so the caller can try the search pipeline.
+   */
+  private async lookupExactNamedSymbols(cg: CodeGraph, symbol: string): Promise<Node[]> {
+    const isQualified = /[.\/]|::/.test(symbol);
+    if (isQualified) {
+      const tail = lastQualifierPart(symbol);
+      const pool = [
+        ...(await cg.getNodesByName(symbol).catch(() => [])),
+        ...(tail && tail !== symbol ? await cg.getNodesByName(tail).catch(() => []) : []),
+        ...(await cg.getNodesByLowerName(symbol).catch(() => [])),
+        ...(tail && tail !== symbol ? await cg.getNodesByLowerName(tail).catch(() => []) : []),
+      ];
+      const seen = new Set<string>();
+      return pool.filter((n) => {
+        if (seen.has(n.id)) return false;
+        seen.add(n.id);
+        return this.matchesSymbol(n, symbol) || n.name === symbol || n.qualifiedName === symbol;
+      });
+    }
+    const exact = await cg.getNodesByName(symbol).catch(() => []);
+    if (exact.length > 0) return exact;
+    return cg.getNodesByLowerName(symbol).catch(() => []);
+  }
+
+  private rankExactNamedNodes(symbol: string, nodes: Node[]): { nodes: Node[]; note: string } {
+    if (nodes.length <= 1) return { nodes, note: '' };
+    const ranked = [...nodes].sort((a, b) => {
+      const aGen = isGeneratedFile(a.filePath) ? 1 : 0;
+      const bGen = isGeneratedFile(b.filePath) ? 1 : 0;
+      return aGen - bGen;
+    });
+    const locations = ranked.map((n) => `${n.kind} at ${n.filePath}:${n.startLine}`);
+    const note = `\n\n> **Note:** Aggregated results across ${ranked.length} symbols named "${symbol}": ${locations.join(', ')}`;
+    return { nodes: ranked, note };
   }
 
   /**

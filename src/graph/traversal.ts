@@ -789,6 +789,37 @@ export class GraphTraverser {
         }
       }
 
+      // 1C form items invoke a command or event handler through an outgoing
+      // `calls` edge. Incoming-only impact would list the button itself and
+      // hide the handler a click actually runs. Follow those calls from form
+      // fields only, so ordinary procedures still report dependents rather
+      // than callees.
+      const formItemIds = expandIds.filter((id) => {
+        const n = waveNodes.get(id);
+        return n !== undefined && n.language === 'form' && n.kind === 'field';
+      });
+      if (formItemIds.length > 0) {
+        const outgoingCalls = await this.fetchAdjacency(formItemIds, 'outgoing', ['calls']);
+        const targetIds = new Set<string>();
+        for (const id of formItemIds) {
+          for (const e of outgoingCalls.get(id) ?? []) {
+            targetIds.add(e.target);
+          }
+        }
+        const targets = await this.store.getNodesByIds([...targetIds]);
+        for (const id of formItemIds) {
+          for (const edge of outgoingCalls.get(id) ?? []) {
+            const targetNode = targets.get(edge.target);
+            if (!targetNode) continue;
+            edges.push(edge);
+            if (!visited.has(targetNode.id) && !nodes.has(targetNode.id)) {
+              nodes.set(targetNode.id, targetNode);
+              nextWave.push({ id: targetNode.id, depth: depthOf.get(id)! + 1 });
+            }
+          }
+        }
+      }
+
       wave = nextWave;
     }
 

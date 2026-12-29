@@ -251,10 +251,18 @@ export class FileLock {
         const stat = fs.statSync(this.lockPath);
         const lockAge = Date.now() - stat.mtimeMs;
 
-        // Treat locks older than the timeout as stale, regardless of PID
-        if (lockAge < FileLock.STALE_TIMEOUT_MS && !isNaN(pid) && this.isProcessAlive(pid)) {
+        // A live holder keeps the lock for the whole index, including runs
+        // that last longer than STALE_TIMEOUT_MS (large 1C trees). Age only
+        // retires a lock whose PID is gone or unreadable.
+        if (!isNaN(pid) && this.isProcessAlive(pid)) {
           throw new Error(
             `SpannerCG database is locked by another process (PID ${pid}). ` +
+            `If this is stale, run 'spannercg unlock' or delete ${this.lockPath}`
+          );
+        }
+        if (lockAge < FileLock.STALE_TIMEOUT_MS && isNaN(pid)) {
+          throw new Error(
+            `SpannerCG database is locked by another process. ` +
             `If this is stale, run 'spannercg unlock' or delete ${this.lockPath}`
           );
         }

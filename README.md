@@ -123,7 +123,7 @@ docker run -d --name spannercg --restart unless-stopped `
   spannercg:local
 ```
 
-The mount must be writable. The container uses the local SQLite graph only. On the first start it builds the index. On later starts it refreshes that index. The image leaves the index watchdog off, because a bind mount can keep the first index silent for more than a minute.
+The mount must be writable. The container uses the local SQLite graph only. Indexing runs in a background process, so the container accepts MCP and CLI as soon as it starts. A query to a repository that is still indexing returns that status; other ready repositories answer at the same time. On later starts a complete current index is left unchanged. The image leaves the index watchdog off, because a bind mount can keep the first index silent for more than a minute.
 
 Several repositories: mount each host folder at its own in-container path and list those paths in `SPANNERCG_CODEBASE`, separated by commas. The repository name is the folder name inside the container.
 

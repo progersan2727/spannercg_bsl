@@ -53,7 +53,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
 import { getCodeGraphDir, setCodeGraphDirOverride, hasCodeGraphDirOverride, isInitialized, isSpannerAttachRoot, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, hasStructuralKeyword, extractCodeTokens } from '../directory';
-import { formatLocalRepoList, listLocalRepos, localReposConfigured } from '../local-repos';
+import { formatLocalRepoList, listLocalRepos, localIndexBusyMessage, localReposConfigured, resolveLocalRepoByPath } from '../local-repos';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
@@ -273,6 +273,14 @@ function resolveProjectPath(pathArg?: string): string {
 
   // Not found - return original path (will fail later with helpful error)
   return absolutePath;
+}
+
+/** Print the indexing/pending status and skip opening a busy local index. */
+function reportBusyLocalIndex(projectPath: string): boolean {
+  const message = localIndexBusyMessage(projectPath);
+  if (!message) return false;
+  console.log(message);
+  return true;
 }
 
 /**
@@ -2022,6 +2030,7 @@ async function runLocalStatus(
     const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
 
     try {
+      if (reportBusyLocalIndex(projectPath)) return;
       if (!isInitialized(projectPath)) {
         if (options.json) {
           console.log(JSON.stringify({
@@ -2228,6 +2237,7 @@ program
       if (options.repo) {
         cg = await openRemoteRepoGraph(projectPath, options.repo);
       } else {
+        if (reportBusyLocalIndex(projectPath)) return;
         if (!isInitialized(projectPath)) {
           error(`SpannerCG not initialized in ${projectPath}`);
           process.exit(1);
@@ -2319,6 +2329,11 @@ program
     const projectPath = resolveProjectPath(options.path);
     const args: Record<string, unknown> = { query: queryParts.join(' ') };
     if (options.repo) args.repo = options.repo;
+    else if (localReposConfigured()) {
+      const mounted = resolveLocalRepoByPath(projectPath);
+      if (mounted) args.repo = mounted.name;
+    }
+    if (!options.repo && reportBusyLocalIndex(projectPath)) return;
     if (options.maxFiles) args.maxFiles = parseInt(options.maxFiles, 10);
     if (options.mode) args.mode = options.mode;
     if (options.kind) args.kind = options.kind;
@@ -2357,7 +2372,7 @@ program
       // `--repo` query needs neither — it serves from the shared instance.
       const canOpenLocal = isInitialized(projectPath) || isSpannerAttachRoot(projectPath);
       const localCg = canOpenLocal ? await CodeGraph.openForQueries(projectPath) : null;
-      if (!localCg && !options.repo) {
+      if (!localCg && !options.repo && !args.repo) {
         error(`SpannerCG isn't available here — no .spannercg/ index exists in ${projectPath}. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable SpannerCG with 'spannercg index'.)`);
         process.exit(1);
       }
@@ -2695,6 +2710,7 @@ program
       // otherwise the local project must be indexed (unchanged behavior).
       let localCg = null;
       if (!options.repo) {
+        if (reportBusyLocalIndex(projectPath)) return;
         if (!isInitialized(projectPath)) {
           error(`SpannerCG isn't available here — no .spannercg/ index exists in ${projectPath}. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable SpannerCG with 'spannercg index'.)`);
           process.exit(1);
@@ -2783,6 +2799,7 @@ program
       if (options.repo) {
         cg = await openRemoteRepoGraph(projectPath, options.repo);
       } else {
+        if (reportBusyLocalIndex(projectPath)) return;
         if (!isInitialized(projectPath)) {
           error(`SpannerCG not initialized in ${projectPath}`);
           process.exit(1);
@@ -3160,6 +3177,7 @@ program
       if (options.repo) {
         cg = await openRemoteRepoGraph(projectPath, options.repo);
       } else {
+        if (reportBusyLocalIndex(projectPath)) return;
         if (!isInitialized(projectPath)) {
           error(`SpannerCG not initialized in ${projectPath}`);
           process.exit(1);
@@ -3244,6 +3262,7 @@ program
       if (options.repo) {
         cg = await openRemoteRepoGraph(projectPath, options.repo);
       } else {
+        if (reportBusyLocalIndex(projectPath)) return;
         if (!isInitialized(projectPath)) {
           error(`SpannerCG not initialized in ${projectPath}`);
           process.exit(1);
@@ -3343,6 +3362,7 @@ Runs against THIS project's index by default; pass --repo to analyze a repo inde
       if (options.repo) {
         cg = await openRemoteRepoGraph(projectPath, options.repo);
       } else {
+        if (reportBusyLocalIndex(projectPath)) return;
         if (!isInitialized(projectPath)) {
           error(`SpannerCG not initialized in ${projectPath}`);
           process.exit(1);
@@ -3457,6 +3477,7 @@ program
       if (options.repo) {
         cg = await openRemoteRepoGraph(projectPath, options.repo);
       } else {
+        if (reportBusyLocalIndex(projectPath)) return;
         if (!isInitialized(projectPath)) {
           error(`SpannerCG not initialized in ${projectPath}`);
           process.exit(1);

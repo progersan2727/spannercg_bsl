@@ -124,11 +124,88 @@ export function describeScope(scope: { kinds?: NodeKind[]; file?: string }): str
   return parts.join(', ');
 }
 
+export function foldIdent(value: string): string {
+  return value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+/** `СокращенноеНаименование` → `Сокращенное Наименование`. */
+export function spacePascalCase(value: string): string {
+  return value
+    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+    .replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, '$1 $2')
+    .trim();
+}
+
+export function extractSynonym(docstring: string | undefined): string | undefined {
+  if (!docstring) return undefined;
+  const m = /^Синоним:\s*(.+)$/m.exec(docstring.trim());
+  return m?.[1]?.trim() || undefined;
+}
+
+export function synonymMatchesQuery(synonym: string, query: string): boolean {
+  const foldedSynonym = foldIdent(synonym);
+  if (!foldedSynonym) return false;
+  return foldedSynonym === foldIdent(query) || foldedSynonym === foldIdent(spacePascalCase(query));
+}
+
+export function countByKind(nodes: Node[]): Array<{ kind: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const node of nodes) {
+    counts.set(node.kind, (counts.get(node.kind) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([kind, count]) => ({ kind, count }));
+}
+
+/**
+ * Census that lets an agent stop after one exact-name answer:
+ * every kind that matched, plus an explicit attribute/field zero when
+ * the name exists only as a function or other non-attribute symbol.
+ */
+export function formatExactCensus(
+  symbol: string,
+  nodes: Node[],
+  scope?: { kinds?: NodeKind[]; file?: string },
+): string {
+  const scopeText = scope ? describeScope(scope) : '';
+  const header = scopeText
+    ? `Exact matches for "${symbol}" with ${scopeText}: ${nodes.length}`
+    : `Exact matches for "${symbol}": ${nodes.length}`;
+  const lines = [header, 'By kind:'];
+  const counts = countByKind(nodes);
+  const fieldCount = nodes.filter((n) => n.kind === 'field').length;
+  const askedAttributes = !scope?.kinds?.length || scope.kinds.includes('field');
+  if (askedAttributes && !counts.some((c) => c.kind === 'field')) {
+    lines.push(`- field (attributes): 0`);
+  }
+  for (const { kind, count } of counts) {
+    const label = kind === 'field' ? 'field (attributes)' : kind;
+    lines.push(`- ${label}: ${count}`);
+  }
+  if (counts.length === 0 && !(askedAttributes && fieldCount === 0)) {
+    lines.push('- none: 0');
+  }
+  return lines.join('\n');
+}
+
+export function formatSynonymMatches(nodes: Node[]): string {
+  if (nodes.length === 0) return '';
+  const lines = ['Synonym matches (not the same name):'];
+  for (const node of nodes.slice(0, 8)) {
+    const synonym = extractSynonym(node.docstring);
+    const syn = synonym ? ` — Синоним: ${synonym}` : '';
+    lines.push(`- \`${node.name}\` (${node.kind}) — ${node.filePath}:${node.startLine}${syn}`);
+  }
+  return lines.join('\n');
+}
+
 export function formatExactMiss(opts: {
   symbol: string;
   scope?: { kinds?: NodeKind[]; file?: string };
   unscoped?: Node[];
   similar?: Array<{ name: string; kind: string; filePath: string; startLine: number }>;
+  synonyms?: Node[];
   tool: 'explore' | 'node';
 }): string {
   const scopeText = opts.scope ? describeScope(opts.scope) : '';
@@ -146,6 +223,11 @@ export function formatExactMiss(opts: {
     for (const node of others.slice(0, 12)) {
       lines.push(`- \`${node.name}\` (${node.kind}) — ${node.filePath}:${node.startLine}`);
     }
+  }
+
+  const synonymBlock = formatSynonymMatches(opts.synonyms ?? []);
+  if (synonymBlock) {
+    lines.push('', synonymBlock);
   }
 
   const similar = (opts.similar ?? []).filter((s) => s.name !== opts.symbol);

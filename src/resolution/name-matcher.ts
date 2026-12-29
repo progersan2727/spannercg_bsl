@@ -523,11 +523,18 @@ export function matchByQualifiedName(
       : nodes;
 
   const candidates = keepForRef(context.getNodesByQualifiedName(ref.referenceName));
+  // A 1C form handler node shares `Form.Name::Handler` with the Module.bsl
+  // procedure. Preferring the call-site file would bind the handler to itself
+  // and hide the BSL implementation from callers.
+  const usable =
+    ref.language === 'form'
+      ? candidates.filter((n) => n.id !== ref.fromNodeId)
+      : candidates;
 
-  if (candidates.length === 1) {
+  if (usable.length === 1) {
     return {
       original: ref,
-      targetNodeId: candidates[0]!.id,
+      targetNodeId: usable[0]!.id,
       confidence: 0.95,
       resolvedBy: 'qualified-name',
     };
@@ -537,8 +544,8 @@ export function matchByQualifiedName(
   // in two files — an ODR clash or separate translation units): prefer the one
   // in the call site's own file before the partial-match fallback below, else
   // the first-indexed def wins and a call in `b/svc` targets `a/svc` (#1079).
-  if (candidates.length > 1) {
-    const ordered = preferCallSiteFile(candidates, ref.filePath);
+  if (usable.length > 1) {
+    const ordered = preferCallSiteFile(usable, ref.filePath);
     if (ordered[0]!.filePath === ref.filePath) {
       return {
         original: ref,
@@ -555,7 +562,8 @@ export function matchByQualifiedName(
   const lastName = parts[parts.length - 1];
   if (lastName) {
     const partialCandidates = keepForRef(context.getNodesByName(lastName))
-      .filter((candidate) => candidate.qualifiedName.endsWith(ref.referenceName));
+      .filter((candidate) => candidate.qualifiedName.endsWith(ref.referenceName))
+      .filter((candidate) => ref.language !== 'form' || candidate.id !== ref.fromNodeId);
     const chosen = preferCallSiteFile(partialCandidates, ref.filePath)[0];
     if (chosen) {
       return {

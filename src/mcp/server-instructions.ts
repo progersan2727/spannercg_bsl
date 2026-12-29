@@ -65,11 +65,12 @@ export const SERVER_INSTRUCTIONS_LOCAL_REPOS = `# SpannerCG — several local re
 
 This server indexes every repository folder mounted at start. There is no default repository.
 
-- Call \`spannercg_list_repos\` to see the mounted names.
+- Call \`spannercg_list_repos\` to see the mounted names and whether each repo is ready, indexing, or pending.
 - Pass that name as \`repo\` on every query, including \`spannercg_explore\`.
+- Query a ready repository even while another repository is indexing. A query to a repository that is indexing or pending returns that status, plus the ready names.
 - Use \`spannercg_explore\` before Read or Grep. One exact symbol name returns the compact precise answer.
 
-Indexing runs when the container starts. Do not run \`spannercg index\` yourself.
+Indexing runs in the background when the container starts. Do not run \`spannercg index\` yourself.
 `;
 
 export const SERVER_INSTRUCTIONS_NO_ROOT_INDEX = `# SpannerCG — available (per-project and cross-repo)

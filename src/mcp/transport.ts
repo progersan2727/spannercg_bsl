@@ -298,8 +298,10 @@ export class StdioTransport extends LineBasedJsonRpcTransport {
       terminal: false,
     });
 
-    this.rl.on('line', async (line) => {
-      await this.handleLine(line);
+    this.rl.on('line', (line) => {
+      // JSON-RPC permits out-of-order responses. Serializing here would make
+      // one slow tools/call stall every later request on this stdio session.
+      void this.handleLine(line);
     });
 
     // readline 'close' fires on a clean stdin EOF. But a socket-backed stdin

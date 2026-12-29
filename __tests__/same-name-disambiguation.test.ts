@@ -126,10 +126,26 @@ describe('same-named symbols across apps (#764)', () => {
     expect(out).not.toContain('Aggregated results');
   });
 
-  it('callers: a non-matching `file` falls back to all definitions with a note', async () => {
+  it('callers: a non-matching `file` reports a scoped miss, not every namesake', async () => {
     const out = await text('spannercg_callers', { symbol: 'findAll', file: 'apps/nonexistent/x.ts' });
-    expect(out).toContain('no definition of "findAll" matches file');
-    expect(out).toContain('2 distinct definitions');
+    expect(out).toContain('No definition of "findAll" matches file "apps/nonexistent/x.ts"');
+    expect(out).toContain('apps/billing/src/users/user.service.ts');
+    expect(out).toContain('apps/admin/src/users/user.service.ts');
+    expect(out).not.toContain('2 distinct definitions');
+    expect(out).not.toContain('showing all definitions');
+    expect(out).not.toContain('user.controller.ts');
+  });
+
+  it('callees and impact: a non-matching `file` does not fall back to every namesake', async () => {
+    const callees = await text('spannercg_callees', { symbol: 'findAll', file: 'apps/nonexistent/x.ts' });
+    expect(callees).toContain('No definition of "findAll" matches file "apps/nonexistent/x.ts"');
+    expect(callees).not.toContain('2 distinct definitions');
+    expect(callees).not.toContain('showing all definitions');
+
+    const impact = await text('spannercg_impact', { symbol: 'UserService', file: 'apps/nonexistent/x.ts' });
+    expect(impact).toContain('No definition of "UserService" matches file "apps/nonexistent/x.ts"');
+    expect(impact).not.toContain('2 distinct definitions');
+    expect(impact).not.toContain('showing all definitions');
   });
 
   it('impact: separate blast radius per definition, never a merged one', async () => {

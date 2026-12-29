@@ -22,6 +22,7 @@ import * as path from 'path';
 import CodeGraph from '../src/index';
 import {
   parseExploreMode,
+  singleFileExploreQuery,
   singleSymbolExploreQuery,
   ToolHandler,
 } from '../src/mcp/tools';
@@ -43,6 +44,16 @@ describe('explore mode helpers', () => {
     expect(singleSymbolExploreQuery('TargetFn NeighborFn')).toBeNull();
     expect(singleSymbolExploreQuery('CommonModules/App/Module.bsl')).toBeNull();
     expect(singleSymbolExploreQuery('session.ts')).toBeNull();
+  });
+
+  it('treats a lone path or source basename as a file query', () => {
+    expect(singleFileExploreQuery('Catalogs/ПодразделенияОрганизаций/Forms/ФормаЭлемента/Ext/Form.xml')).toBe(
+      'Catalogs/ПодразделенияОрганизаций/Forms/ФормаЭлемента/Ext/Form.xml',
+    );
+    expect(singleFileExploreQuery('Form.xml')).toBe('Form.xml');
+    expect(singleFileExploreQuery('session.ts')).toBe('session.ts');
+    expect(singleFileExploreQuery('TargetFn')).toBeNull();
+    expect(singleFileExploreQuery('how does TargetFn work')).toBeNull();
   });
 });
 

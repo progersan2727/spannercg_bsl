@@ -26,6 +26,7 @@ describe('local repo registry', () => {
     if (originalRepos === undefined) delete process.env[ENV];
     else process.env[ENV] = originalRepos;
     delete process.env.SPANNERCG_LOCAL_REPOS_FILE;
+    delete process.env.SPANNERCG_INDEX_STATUS_DIR;
     if (originalTools === undefined) delete process.env[TOOLS];
     else process.env[TOOLS] = originalTools;
     for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
@@ -107,5 +108,38 @@ describe('local repo registry', () => {
     expect(missing.content[0]!.text).toMatch(/Pass `repo`/);
     const listed = await new ToolHandler(null).execute('spannercg_list_repos', {});
     expect(listed.content[0]!.text).toContain('alpha');
+  });
+
+  it('reports indexing separately from ready repositories', async () => {
+    const ready = tempRepo('ready-repo');
+    const busy = tempRepo('busy-repo');
+    const statusDir = path.join(path.dirname(ready), 'status');
+    fs.mkdirSync(statusDir);
+    fs.writeFileSync(path.join(statusDir, 'ready-repo'), 'ready\n');
+    fs.writeFileSync(path.join(statusDir, 'busy-repo'), 'indexing\n');
+    fs.mkdirSync(path.join(ready, '.spannercg'));
+    fs.writeFileSync(path.join(ready, '.spannercg', 'spannercg.db'), '');
+    fs.mkdirSync(path.join(busy, '.spannercg'));
+    fs.writeFileSync(path.join(busy, '.spannercg', 'spannercg.db'), '');
+    process.env[ENV] = `${ready},${busy}`;
+    process.env.SPANNERCG_INDEX_STATUS_DIR = statusDir;
+    process.env[TOOLS] = 'explore,list_repos';
+
+    const listed = listLocalRepos();
+    expect(listed.map((repo) => [repo.name, repo.status])).toEqual([
+      ['ready-repo', 'ready'],
+      ['busy-repo', 'indexing'],
+    ]);
+    const text = (await new ToolHandler(null).execute('spannercg_list_repos', {})).content[0]!.text;
+    expect(text).toContain('(ready)');
+    expect(text).toContain('(indexing)');
+    expect(text).not.toMatch(/busy-repo.*indexed/);
+
+    const blocked = await new ToolHandler(null).execute('spannercg_explore', {
+      query: 'Main',
+      repo: 'busy-repo',
+    });
+    expect(blocked.content[0]!.text).toMatch(/currently indexing/);
+    expect(blocked.content[0]!.text).toContain('ready-repo');
   });
 });

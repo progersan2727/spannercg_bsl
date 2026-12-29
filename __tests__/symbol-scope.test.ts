@@ -9,9 +9,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   applySymbolScope,
+  formatExactCensus,
   formatExactMiss,
   parseExploreScope,
   parseKindFilter,
+  synonymMatchesQuery,
 } from '../src/mcp/symbol-scope';
 import type { Node } from '../src/types';
 
@@ -57,6 +59,20 @@ describe('symbol scope helpers', () => {
     ];
     expect(applySymbolScope(nodes, { kinds: ['field'] })).toHaveLength(1);
     expect(applySymbolScope(nodes, { file: 'Catalogs/ПодразделенияОрганизаций.xml' })[0]?.kind).toBe('field');
+  });
+
+  it('matches a 1C synonym to the compact identifier', () => {
+    expect(synonymMatchesQuery('Сокращенное наименование', 'СокращенноеНаименование')).toBe(true);
+    expect(synonymMatchesQuery('Это обособленное подразделение', 'СокращенноеНаименование')).toBe(false);
+  });
+
+  it('census reports attribute zero when only a function matched', () => {
+    const text = formatExactCensus('СокращенноеНаименование', [
+      node({ name: 'СокращенноеНаименование', kind: 'function', filePath: 'Module.bsl' }),
+    ]);
+    expect(text).toContain('Exact matches for "СокращенноеНаименование": 1');
+    expect(text).toContain('field (attributes): 0');
+    expect(text).toContain('function: 1');
   });
 
   it('formats a scoped zero with other-kind hits', () => {

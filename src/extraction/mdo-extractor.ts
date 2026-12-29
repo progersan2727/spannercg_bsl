@@ -9,6 +9,7 @@
 import { Edge, ExtractionResult, Node, UnresolvedReference } from '../types';
 import { generateNodeId } from './tree-sitter-helpers';
 import { describeMdoObject, edtRefToMetadata } from './bsl-path';
+import { edtSynonym, synonymDocstring } from './metadata-synonym';
 
 /**
  * EDT metadata extractor for `.mdo` files.
@@ -38,7 +39,14 @@ export class MdoExtractor {
     }
 
     const qualified = describeMdoObject(this.filePath, objectName);
-    const objectNode = this.createNode('class', objectName, qualified, 1, this.lineCount());
+    const objectNode = this.createNode(
+      'class',
+      objectName,
+      qualified,
+      1,
+      this.lineCount(),
+      synonymDocstring(edtSynonym(this.source)),
+    );
     this.edges.push({ source: fileNode.id, target: objectNode.id, kind: 'contains' });
 
     const withoutTabular = this.source.replace(
@@ -96,7 +104,8 @@ export class MdoExtractor {
     name: string,
     qualifiedName: string,
     startLine: number,
-    endLine: number
+    endLine: number,
+    docstring?: string,
   ): Node {
     const node: Node = {
       id: generateNodeId(this.filePath, kind, qualifiedName, startLine),
@@ -109,6 +118,7 @@ export class MdoExtractor {
       endLine,
       startColumn: 0,
       endColumn: 0,
+      docstring,
       updatedAt: Date.now(),
     };
     this.nodes.push(node);
@@ -137,7 +147,14 @@ export class MdoExtractor {
       const name = /<name>([^<]+)<\/name>/.exec(body)?.[1]?.trim();
       if (!name) continue;
       const line = source === this.source ? this.lineAt(m.index) : 1;
-      const node = this.createNode(kind, name, `${parent.qualifiedName}.${name}`, line, line);
+      const node = this.createNode(
+        kind,
+        name,
+        `${parent.qualifiedName}.${name}`,
+        line,
+        line,
+        synonymDocstring(edtSynonym(body)),
+      );
       this.edges.push({ source: parent.id, target: node.id, kind: 'contains' });
     }
   }
@@ -155,7 +172,8 @@ export class MdoExtractor {
         name,
         `${parent.qualifiedName}.${name}`,
         line,
-        line
+        line,
+        synonymDocstring(edtSynonym(body)),
       );
       this.edges.push({ source: parent.id, target: section.id, kind: 'contains' });
       const attrRe = /<attributes\b[^>]*>([\s\S]*?)<\/attributes>/g;
@@ -168,7 +186,8 @@ export class MdoExtractor {
           attrName,
           `${section.qualifiedName}.${attrName}`,
           line,
-          line
+          line,
+          synonymDocstring(edtSynonym(am[1] ?? '')),
         );
         this.edges.push({ source: section.id, target: attr.id, kind: 'contains' });
       }

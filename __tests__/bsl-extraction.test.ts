@@ -15,7 +15,7 @@ import {
   isLanguageSupported,
   loadAllGrammars,
 } from '../src/extraction/grammars';
-import { describeBslModule, describeForm } from '../src/extraction/bsl-path';
+import { describeBslModule, describeConfiguratorMetadata, describeForm } from '../src/extraction/bsl-path';
 
 beforeAll(async () => {
   await initGrammars();
@@ -58,6 +58,19 @@ describe('BSL path identity', () => {
     expect(describeForm('src/Catalogs/лксЗаявки/Forms/ФормаЭлемента/Form.form')).toBe(
       'Catalog.лксЗаявки.Form.ФормаЭлемента'
     );
+    expect(
+      describeForm('Catalogs/ПодразделенияОрганизаций/Forms/ФормаЭлемента/Ext/Form.xml')
+    ).toBe('Catalog.ПодразделенияОрганизаций.Form.ФормаЭлемента');
+    expect(
+      describeConfiguratorMetadata('Catalogs/ПодразделенияОрганизаций.xml', 'ПодразделенияОрганизаций')
+        .qualifiedName
+    ).toBe('Catalog.ПодразделенияОрганизаций');
+    expect(
+      describeConfiguratorMetadata(
+        'Catalogs/ПодразделенияОрганизаций/Forms/ФормаЭлемента.xml',
+        'ФормаЭлемента'
+      ).qualifiedName
+    ).toBe('Catalog.ПодразделенияОрганизаций.Form.ФормаЭлемента');
   });
 });
 
@@ -178,5 +191,115 @@ describe('EDT metadata and forms', () => {
     expect(refs).toContain(
       'InformationRegister.лксОчередьАктуализацияИсполнителей.Form.ListForm::АктуализироватьСейчас'
     );
+  });
+});
+
+describe('Configurator metadata and forms', () => {
+  it('extracts a catalog, attributes, tabular sections, and type refs', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+	<Catalog uuid="a220310c-67c9-4f74-b7af-3fb6b9ad0176">
+		<InternalInfo>
+			<xr:GeneratedType name="CatalogRef.ПодразделенияОрганизаций" category="Ref"/>
+		</InternalInfo>
+		<Properties>
+			<Name>ПодразделенияОрганизаций</Name>
+			<DefaultObjectForm>Catalog.ПодразделенияОрганизаций.Form.ФормаЭлемента</DefaultObjectForm>
+		</Properties>
+		<ChildObjects>
+			<Attribute uuid="c537650a-f18e-40f1-a815-0b9a0911d5ff">
+				<Properties>
+					<Name>Р_СокращенноеНаименование</Name>
+					<Synonym>
+						<v8:item>
+							<v8:lang>ru</v8:lang>
+							<v8:content>Сокращенное наименование</v8:content>
+						</v8:item>
+					</Synonym>
+					<Type>
+						<v8:Type>xs:string</v8:Type>
+					</Type>
+				</Properties>
+			</Attribute>
+			<Attribute uuid="3efa11a4-787e-496a-88ef-a3dff16373dc">
+				<Properties>
+					<Name>Владелец</Name>
+					<Type>
+						<v8:Type>cfg:CatalogRef.Организации</v8:Type>
+					</Type>
+				</Properties>
+			</Attribute>
+			<TabularSection uuid="4b8dbace-beda-4010-a052-35efb8c8ecd4">
+				<Properties>
+					<Name>ДополнительныеРеквизиты</Name>
+				</Properties>
+				<ChildObjects>
+					<Attribute uuid="bbcc3af2-ed68-433b-aae4-118ac632c957">
+						<Properties>
+							<Name>Свойство</Name>
+						</Properties>
+					</Attribute>
+				</ChildObjects>
+			</TabularSection>
+			<Form>ФормаЭлемента</Form>
+		</ChildObjects>
+	</Catalog>
+</MetaDataObject>`;
+    const result = extractFromSource('Catalogs/ПодразделенияОрганизаций.xml', xml);
+    const names = result.nodes.map((n) => n.qualifiedName);
+    expect(names).toContain('Catalog.ПодразделенияОрганизаций');
+    expect(names).toContain('Catalog.ПодразделенияОрганизаций.Р_СокращенноеНаименование');
+    expect(
+      result.nodes.find((n) => n.qualifiedName === 'Catalog.ПодразделенияОрганизаций.Р_СокращенноеНаименование')
+        ?.docstring,
+    ).toBe('Синоним: Сокращенное наименование');
+    expect(names).toContain('Catalog.ПодразделенияОрганизаций.ДополнительныеРеквизиты');
+    expect(names).toContain('Catalog.ПодразделенияОрганизаций.ДополнительныеРеквизиты.Свойство');
+    expect(names).not.toContain('Catalog.ПодразделенияОрганизаций.Свойство');
+    const refs = result.unresolvedReferences.map((r) => r.referenceName);
+    expect(refs).toContain('Catalog.Организации');
+    expect(refs).toContain('Catalog.ПодразделенияОрганизаций.Form.ФормаЭлемента');
+  });
+
+  it('extracts Configurator form event and command handlers', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform">
+	<Events>
+		<Event name="OnCreateAtServer">ПриСозданииНаСервере</Event>
+	</Events>
+	<Commands>
+		<Command name="КомандаЗаписать" id="1">
+			<Action>КомандаЗаписать</Action>
+		</Command>
+	</Commands>
+</Form>`;
+    const result = extractFromSource(
+      'Catalogs/ПодразделенияОрганизаций/Forms/ФормаЭлемента/Ext/Form.xml',
+      xml
+    );
+    expect(
+      result.nodes.some(
+        (n) => n.qualifiedName === 'Catalog.ПодразделенияОрганизаций.Form.ФормаЭлемента'
+      )
+    ).toBe(true);
+    const refs = result.unresolvedReferences.map((r) => r.referenceName);
+    expect(refs).toContain(
+      'Catalog.ПодразделенияОрганизаций.Form.ФормаЭлемента::ПриСозданииНаСервере'
+    );
+    expect(refs).toContain(
+      'Catalog.ПодразделенияОрганизаций.Form.ФормаЭлемента::КомандаЗаписать'
+    );
+  });
+
+  it('leaves dumpinfo and ordinary XML without 1C symbols', () => {
+    const dump = `<?xml version="1.0" encoding="UTF-8"?>
+<ConfigDumpInfo xmlns="http://v8.1c.ru/8.3/xcf/dumpinfo">
+	<ConfigVersions>
+		<Metadata name="Catalog.ПодразделенияОрганизаций" id="1"/>
+	</ConfigVersions>
+</ConfigDumpInfo>`;
+    const result = extractFromSource('ConfigDumpInfo.xml', dump);
+    expect(result.nodes).toHaveLength(1);
+    expect(result.nodes[0]?.kind).toBe('file');
   });
 });

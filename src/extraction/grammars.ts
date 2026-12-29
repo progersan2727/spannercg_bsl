@@ -151,8 +151,8 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.cu': 'cpp',
   '.cuh': 'cpp',
   '.nix': 'nix',
-  // XML: file-level tracking; the MyBatis extractor matches `<mapper namespace="...">`
-  // shape and emits SQL-statement nodes (other XML returns empty).
+  // XML: MyBatis mapper statements, plus 1C Configurator metadata / Form.xml.
+  // Other XML stays file-level so pom.xml and dumpinfo do not emit symbols.
   '.xml': 'xml',
   // COBOL: programs (.cbl/.cob) and copybooks (.cpy). Vendored grammar
   // (patched yutaro-sakamoto/tree-sitter-cobol) handles fixed-format column

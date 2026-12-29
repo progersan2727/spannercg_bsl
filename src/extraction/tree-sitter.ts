@@ -41,6 +41,12 @@ import { CfmlExtractor } from './cfml-extractor';
 import { BslExtractor } from './bsl-extractor';
 import { MdoExtractor } from './mdo-extractor';
 import { FormExtractor } from './form-extractor';
+import {
+  ConfiguratorFormExtractor,
+  ConfiguratorMetadataExtractor,
+  isConfiguratorFormXml,
+  isConfiguratorMetadataXml,
+} from './configurator-extractor';
 import { SdblExtractor } from './sdbl-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import {
@@ -6702,10 +6708,17 @@ export function extractFromSource(
     const extractor = new RazorExtractor(filePath, source);
     result = extractor.extract();
   } else if (detectedLanguage === 'xml') {
-    // Custom extractor for MyBatis mapper XML. Non-mapper XML returns just a
-    // file node so the watcher tracks it without emitting symbols.
-    const extractor = new MyBatisExtractor(filePath, source);
-    result = extractor.extract();
+    // 1C Configurator dumps store metadata and forms as XML. Detect those
+    // shapes first; MyBatis stays the fallback for mapper XML, and any other
+    // XML still returns just a file node.
+    if (isConfiguratorFormXml(filePath, source)) {
+      result = new ConfiguratorFormExtractor(filePath, source).extract();
+    } else if (isConfiguratorMetadataXml(source)) {
+      result = new ConfiguratorMetadataExtractor(filePath, source).extract();
+    } else {
+      const extractor = new MyBatisExtractor(filePath, source);
+      result = extractor.extract();
+    }
   } else if (detectedLanguage === 'bsl') {
     const extractor = new BslExtractor(filePath, source);
     result = extractor.extract();

@@ -103,13 +103,27 @@ index_one() {
     log "Skipping index of $repo (SPANNERCG_SKIP_INDEX=1)."
     return 0
   fi
-  if [ -f "$repo/.spannercg/spannercg.db" ]; then
-    log "Refreshing $repo…"
-    spannercg sync "$repo" --quiet
-  else
-    log "Indexing $repo into local SQLite (.spannercg/)…"
-    spannercg index "$repo" --quiet
-  fi
+  decision=$(spannercg index-needed "$repo")
+  case "$decision" in
+    skip)
+      log "Already indexed $repo, skipping."
+      ;;
+    sync)
+      log "Refreshing $repo…"
+      spannercg sync "$repo" --quiet
+      ;;
+    reindex)
+      log "Reindexing $repo into local SQLite (.spannercg/)…"
+      spannercg index "$repo" --quiet
+      ;;
+    index)
+      log "Indexing $repo into local SQLite (.spannercg/)…"
+      spannercg index "$repo" --quiet
+      ;;
+    *)
+      die "unexpected index-needed result for $repo: $decision"
+      ;;
+  esac
 }
 
 index_codebase() {
@@ -137,7 +151,6 @@ first_repo() {
 case "$MODE" in
   serve)
     index_codebase
-    run_status
     log "SpannerCG is ready for $REPO_COUNT repositor$( [ "$REPO_COUNT" -eq 1 ] && printf 'y' || printf 'ies' ): $REPOS"
     log "  repos:   docker exec <container> spannercg repos"
     log "  query:   docker exec <container> spannercg query <symbol> --path <repo-path>"

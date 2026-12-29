@@ -267,8 +267,31 @@ export function describeMdoObject(filePath: string, objectName: string): string 
 }
 
 export function describeForm(filePath: string): string {
-  const fakeModule = normalizePath(filePath).replace(/Form\.form$/i, 'Module.bsl');
+  const fakeModule = normalizePath(filePath)
+    .replace(/Form\.form$/i, 'Module.bsl')
+    .replace(/(^|\/)Form\.xml$/i, '$1Module.bsl');
   return describeBslModule(fakeModule).moduleName;
+}
+
+/** Configurator dump object XML: `Catalogs/Name.xml` or `Catalogs/Name/Forms/Form.xml`. */
+export function describeConfiguratorMetadata(
+  filePath: string,
+  objectName: string
+): { qualifiedName: string; kind: 'class' | 'component' } {
+  const p = normalizePath(filePath);
+  const formDesc = /^(.*\/)?([^/]+)\/Forms\/([^/]+)\.xml$/i.exec(p);
+  if (formDesc) {
+    const parentPath = `${formDesc[1] ?? ''}${formDesc[2]}.xml`;
+    const parent = describeMdoObject(parentPath, formDesc[2]!);
+    return { qualifiedName: `${parent}.Form.${objectName}`, kind: 'component' };
+  }
+  const commandDesc = /^(.*\/)?([^/]+)\/Commands\/([^/]+)\.xml$/i.exec(p);
+  if (commandDesc) {
+    const parentPath = `${commandDesc[1] ?? ''}${commandDesc[2]}.xml`;
+    const parent = describeMdoObject(parentPath, commandDesc[2]!);
+    return { qualifiedName: `${parent}.Command.${objectName}`, kind: 'component' };
+  }
+  return { qualifiedName: describeMdoObject(p, objectName), kind: 'class' };
 }
 
 /** Convert a dotted 1C call `A.B.C` into the resolver form `A.B::C`. */

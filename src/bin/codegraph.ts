@@ -70,6 +70,7 @@ import { installFatalHandlers } from './fatal-handler';
 import { relaunchWithWasmRuntimeFlagsIfNeeded } from '../extraction/wasm-runtime-flags';
 import { installCommandSupervision } from './command-supervision';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
+import { decideIndexNeed } from '../index-needed';
 
 // Decided once, before `--color`/`--no-color` are stripped from argv below
 // (#1281). Piped/redirected stdout, NO_COLOR, or --no-color -> plain output.
@@ -1898,6 +1899,16 @@ async function runStatusPortal(
 }
 
 program
+  .command('index-needed [path]')
+  .description('Print skip, index, reindex, or sync for container start')
+  .action((pathArg: string | undefined) => {
+    const projectPath = resolveProjectPath(pathArg);
+    const refresh = process.env.SPANNERCG_REFRESH === '1';
+    const decision = decideIndexNeed(projectPath, { refresh });
+    process.stdout.write(`${decision.action}\n`);
+  });
+
+program
   .command('status [path]')
   .description('Show the shared instance: every indexed repo and its stats')
   .option('-j, --json', 'Output as JSON')
@@ -2301,13 +2312,17 @@ program
   .option('--repo <name>', 'Explore ANOTHER repo indexed on the shared instance instead of the local project (e.g. --repo intellij). Same resolution + output as the MCP tool\'s repo argument.')
   .option('--max-files <number>', 'Maximum number of files to include source from')
   .option('--mode <mode>', 'Explore shape: auto (default), precise, or full')
+  .option('--kind <kind>', 'Keep only this node kind (field/attribute, function, class, …)')
+  .option('--file <file>', 'Keep only definitions in this file or path suffix')
   .option('--no-daemon', 'Serve this call in-process instead of through the shared background helper')
-  .action(async (queryParts: string[], options: { path?: string; repo?: string; maxFiles?: string; mode?: string; daemon?: boolean }) => {
+  .action(async (queryParts: string[], options: { path?: string; repo?: string; maxFiles?: string; mode?: string; kind?: string; file?: string; daemon?: boolean }) => {
     const projectPath = resolveProjectPath(options.path);
     const args: Record<string, unknown> = { query: queryParts.join(' ') };
     if (options.repo) args.repo = options.repo;
     if (options.maxFiles) args.maxFiles = parseInt(options.maxFiles, 10);
     if (options.mode) args.mode = options.mode;
+    if (options.kind) args.kind = options.kind;
+    if (options.file) args.file = options.file;
 
     // ── Warm path: the shared daemon (spawned if absent). ──
     const daemonAllowed = options.daemon !== false && process.env.SPANNERCG_NO_DAEMON !== '1';
@@ -2656,11 +2671,12 @@ program
   .description('One symbol\'s source + caller/callee trail, or read a file with line numbers + dependents (same output as the spannercg_node MCP tool)')
   .option('-p, --path <path>', 'Project path')
   .option('--repo <name>', 'Read from a repo indexed on the shared instance instead of the local project (no checkout needed, e.g. --repo intellij)')
-  .option('-f, --file <file>', 'Treat as file mode (or disambiguate a symbol to this file)')
+  .option('-f, --file <file>', 'Treat as file mode (or keep only definitions of a symbol in this file)')
+  .option('--kind <kind>', 'Keep only this node kind (field/attribute, function, class, …)')
   .option('--offset <number>', 'File mode: 1-based start line')
   .option('--limit <number>', 'File mode: maximum lines')
   .option('--symbols-only', 'File mode: just the symbol map + dependents')
-  .action(async (name: string | undefined, options: { path?: string; repo?: string; file?: string; offset?: string; limit?: string; symbolsOnly?: boolean }) => {
+  .action(async (name: string | undefined, options: { path?: string; repo?: string; file?: string; kind?: string; offset?: string; limit?: string; symbolsOnly?: boolean }) => {
     // Need a symbol (positional) OR a file (--file / a path-like positional).
     // With [name] optional, a bare `spannercg node` reaches here with neither
     // and must be told what to pass, rather than crashing downstream.
@@ -2722,6 +2738,7 @@ program
       if (options.offset) args.offset = parseInt(options.offset, 10);
       if (options.limit) args.limit = parseInt(options.limit, 10);
       if (options.symbolsOnly) args.symbolsOnly = true;
+      if (options.kind) args.kind = options.kind;
 
       const result = await handler.execute('spannercg_node', args);
 

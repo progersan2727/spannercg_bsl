@@ -49,6 +49,13 @@ import { isGeneratedFile } from '../extraction/generated-detection';
 import { scanDynamicDispatch } from './dynamic-boundaries';
 import { createSourceProvider, type SourceProvider } from './source-provider';
 import {
+  applySymbolScope,
+  formatExactMiss,
+  parseExploreScope,
+  parseKindFilter,
+  type SymbolScope,
+} from './symbol-scope';
+import {
   formatLocalRepoList,
   listLocalRepos,
   localRepoRequiredMessage,
@@ -740,7 +747,7 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'spannercg_node',
-    description: 'Two modes. (1) READ A FILE — use INSTEAD of the Read tool: pass `file` (a path or basename) with no `symbol` and it returns that file\'s current on-disk source with line numbers, exactly the shape Read gives you (`<n>\\t<line>`, safe to Edit from), narrowable with `offset`/`limit` just like Read — PLUS a one-line note of which files depend on it. Same bytes as Read, faster (served from the index), with the blast radius attached. Use it whenever you would Read a source file. (2) ONE SYMBOL you can name — its location, signature, verbatim source (includeCode=true) and caller/callee trail in one call, so before changing it you see what calls it and what your edit would break. For an AMBIGUOUS name it returns EVERY matching definition\'s body in one call (so you never Read a file to find the right overload); pass `file`/`line` to pin one. Use spannercg_explore for several related symbols or the full flow.',
+    description: 'Two modes. (1) READ A FILE — use INSTEAD of the Read tool: pass `file` (a path or basename) with no `symbol` and it returns that file\'s current on-disk source with line numbers, exactly the shape Read gives you (`<n>\\t<line>`, safe to Edit from), narrowable with `offset`/`limit` just like Read — PLUS a one-line note of which files depend on it. Same bytes as Read, faster (served from the index), with the blast radius attached. Use it whenever you would Read a source file. (2) ONE SYMBOL you can name — its location, signature, verbatim source (includeCode=true) and caller/callee trail in one call, so before changing it you see what calls it and what your edit would break. For an AMBIGUOUS name it returns EVERY matching definition\'s body in one call (so you never Read a file to find the right overload); pass `file`/`line`/`kind` to pin one. `kind=attribute` (or `field`) asks specifically for a metadata attribute. A missing exact name returns 0 matches, not a fuzzy substitute. Use spannercg_explore for several related symbols or the full flow.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -755,7 +762,11 @@ export const tools: ToolDefinition[] = [
         },
         file: {
           type: 'string',
-          description: 'A file path or basename (e.g. "harness.rs", "src/auth/session.ts"). Pass it ALONE (no symbol) to READ the file like the Read tool — its full source with line numbers + which files depend on it. Or pass it WITH a symbol to disambiguate an overloaded name to the definition in this file.',
+          description: 'A file path or basename (e.g. "harness.rs", "src/auth/session.ts"). Pass it ALONE (no symbol) to READ the file like the Read tool — its full source with line numbers + which files depend on it. Or pass it WITH a symbol to keep only definitions in this file. If the name exists elsewhere but not in this file, the answer is 0 matches in the file, plus the other locations.',
+        },
+        kind: {
+          type: 'string',
+          description: 'Symbol mode: keep only this node kind. Use `field` or `attribute` for a 1C metadata attribute, `function` for a BSL procedure. A scoped miss returns 0 instead of a same-named symbol of another kind.',
         },
         offset: {
           type: 'number',
@@ -783,7 +794,7 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'spannercg_explore',
-    description: 'PRIMARY TOOL — call FIRST for almost any question OR before an edit: how does X work, architecture, a bug, where/what is X, surveying an area, or the symbols you are about to change. Default mode=auto: a single exact symbol name returns a compact precise answer (that definition, callers, impact, blast radius); a natural-language question, several names, or a file path returns the full survey with verbatim source grouped by file. Pass mode=full to force the survey, or mode=precise to force the compact named-symbol answer. Treat returned source as already Read.',
+    description: 'PRIMARY TOOL — call FIRST for almost any question OR before an edit: how does X work, architecture, a bug, where/what is X, surveying an area, or the symbols you are about to change. Default mode=auto: a single exact symbol name returns a compact precise answer (that definition, callers, impact, blast radius); a natural-language question, several names, or a file path returns the full survey with verbatim source grouped by file. Pass mode=full to force the survey, or mode=precise to force the compact named-symbol answer. For a metadata attribute, pass kind=attribute (or kind=field) and file=Catalogs/Name.xml, or query `kind:attribute path:Catalogs/Name.xml AttrName`. A missing exact name returns 0 matches instead of similarly spelled symbols. Treat returned source as already Read.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -801,6 +812,14 @@ export const tools: ToolDefinition[] = [
           description: 'Response shape. auto (default): precise for one exact symbol name, full otherwise. precise: compact definition + callers + impact. full: the original multi-file survey.',
           enum: ['auto', 'precise', 'full'],
           default: 'auto',
+        },
+        kind: {
+          type: 'string',
+          description: 'Keep only this node kind. Use `field` or `attribute` when the question is about a 1C metadata attribute; `function` for a BSL procedure. Combine with `file` to ask about one object. A scoped miss returns 0.',
+        },
+        file: {
+          type: 'string',
+          description: 'Keep only definitions in this file or path suffix (e.g. "Catalogs/ПодразделенияОрганизаций.xml"). Use with an attribute name to ask whether that object has the attribute.',
         },
         projectPath: projectPathProperty,
         repo: repoProperty,
@@ -3141,8 +3160,35 @@ export class ToolHandler {
 
   /**
    * Exact-name lookup for precise explore. Unlike findSymbolMatches, this
-   * never falls back to a fuzzy FTS hit: a miss returns [] so auto mode
-   * can continue into the full survey.
+   * never falls back to a fuzzy FTS hit: a miss returns [] so the caller
+   * can report 0 exact matches.
+   */
+  private async renderExactMiss(
+    cg: CodeGraph,
+    symbol: string,
+    scope: SymbolScope,
+    unscoped: Node[],
+    tool: 'explore' | 'node',
+  ): Promise<string> {
+    let similar: Array<{ name: string; kind: string; filePath: string; startLine: number }> = [];
+    if (unscoped.length === 0) {
+      try {
+        const hits = await cg.searchNodes(symbol, { limit: 8 });
+        similar = hits
+          .map((h) => h.node)
+          .filter((n) => n.kind !== 'file' && n.kind !== 'import' && n.kind !== 'export' && n.name !== symbol)
+          .map((n) => ({ name: n.name, kind: n.kind, filePath: n.filePath, startLine: n.startLine }));
+      } catch {
+        similar = [];
+      }
+    }
+    return formatExactMiss({ symbol, scope, unscoped, similar, tool });
+  }
+
+  /**
+   * Exact-name lookup for precise explore. Unlike findSymbolMatches, this
+   * never falls back to a fuzzy FTS hit: a miss returns [] so the caller
+   * can report 0 exact matches.
    */
   private async findExactExploreSymbols(cg: CodeGraph, symbol: string): Promise<Node[]> {
     const skip = new Set(['import', 'export', 'file']);
@@ -3177,20 +3223,25 @@ export class ToolHandler {
   /**
    * Compact explore answer for one exact symbol name: definition bodies,
    * callers/callees trail, depth-2 impact, and blast radius. Returns null
-   * when the query is not a single name or the name has no exact match,
-   * so the caller can fall through to the full survey.
+   * only when the query is not a single name, so auto/precise can fall
+   * through to the full survey for natural-language questions. A single
+   * name with no exact match returns 0 instead of a fuzzy survey.
    */
   private async tryPreciseExplore(
     cg: CodeGraph,
     src: SourceProvider,
     query: string,
     requestedMode: ExploreMode,
+    scope: SymbolScope = { text: query, kinds: [] },
   ): Promise<ToolResult | null> {
     const symbol = singleSymbolExploreQuery(query);
     if (!symbol) return null;
 
-    const matches = await this.findExactExploreSymbols(cg, symbol);
-    if (matches.length === 0) return null;
+    const unscoped = await this.findExactExploreSymbols(cg, symbol);
+    const matches = applySymbolScope(unscoped, scope);
+    if (matches.length === 0) {
+      return this.textResult(await this.renderExactMiss(cg, symbol, scope, unscoped, 'explore'));
+    }
 
     const BODY_CAP = 8;
     const shown = matches.slice(0, BODY_CAP);
@@ -3271,7 +3322,9 @@ export class ToolHandler {
     if (typeof rawQuery !== 'string') return rawQuery;
     // One normalization point so the flow-builder, relevance search, and
     // ranking all see the same canonical spelling (Erlang `mod:fn/arity`).
-    const query = normalizeQuerySpelling(rawQuery);
+    const originalQuery = normalizeQuerySpelling(rawQuery);
+    const scope = parseExploreScope(originalQuery, args);
+    const query = scope.text || originalQuery;
 
     const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
     // One SourceProvider per call (E3 / task #54): every body read below —
@@ -3285,7 +3338,7 @@ export class ToolHandler {
     // and then dumps neighboring procedures from the same god-file module.
     const requestedMode = parseExploreMode(args.mode);
     if (requestedMode !== 'full') {
-      const precise = await this.tryPreciseExplore(cg, src, query, requestedMode);
+      const precise = await this.tryPreciseExplore(cg, src, query, requestedMode, scope);
       if (precise) return precise;
     }
 
@@ -3567,6 +3620,12 @@ export class ToolHandler {
     }
 
     // Step 2: Group nodes by file, score by relevance
+    if (scope.kinds.length > 0 || scope.file) {
+      for (const [id, node] of [...subgraph.nodes]) {
+        if (applySymbolScope([node], scope).length === 0) subgraph.nodes.delete(id);
+      }
+    }
+
     const fileGroups = new Map<string, { nodes: Node[]; score: number }>();
     const entryNodeIds = new Set([...subgraph.roots, ...namedSeedIds]);
 
@@ -4783,31 +4842,28 @@ export class ToolHandler {
     if (typeof symbol !== 'string') return symbol;
 
     let matches = await this.findSymbolMatches(cg, symbol);
+    const kindFilter = parseKindFilter(args.kind);
+    const unscoped = matches;
+    if (kindFilter.length > 0 || fileHint) {
+      matches = applySymbolScope(matches, { kinds: kindFilter, file: fileHint });
+    }
     if (matches.length === 0) {
-      return this.textResult(`Symbol "${symbol}" not found in the codebase`);
+      return this.textResult(await this.renderExactMiss(
+        cg,
+        symbol,
+        { text: symbol, kinds: kindFilter, file: fileHint },
+        unscoped,
+        'node',
+      ));
     }
 
-    // Disambiguate a heavily-overloaded name to a specific definition the caller
-    // pinned by file/line (the `file:line` a trail or another tool showed it) —
-    // so it can fetch e.g. `Harness::poll` at harness.rs:153 out of 50+ `poll`s
-    // instead of Reading. file matches by path suffix/substring; line prefers the
-    // def whose body contains it, else the nearest start. Only narrows (never
-    // empties — if a hint matches nothing it's ignored).
-    if (matches.length > 1 && (fileHint || lineHint !== undefined)) {
-      const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase();
-      let narrowed = matches;
-      if (fileHint) {
-        const fh = norm(fileHint);
-        const byFile = narrowed.filter((n) => norm(n.filePath).endsWith(fh) || norm(n.filePath).includes(fh));
-        if (byFile.length > 0) narrowed = byFile;
-      }
-      if (lineHint !== undefined && narrowed.length > 1) {
-        const containing = narrowed.filter((n) => n.startLine <= lineHint && (n.endLine ?? n.startLine) >= lineHint);
-        narrowed = containing.length > 0
-          ? containing
-          : [...narrowed].sort((a, b) => Math.abs(a.startLine - lineHint) - Math.abs(b.startLine - lineHint)).slice(0, 1);
-      }
-      if (narrowed.length > 0) matches = narrowed;
+    // Disambiguate remaining overloads by line (the `file:line` a trail showed).
+    // file/kind already narrowed above and stay empty when they match nothing.
+    if (matches.length > 1 && lineHint !== undefined) {
+      const containing = matches.filter((n) => n.startLine <= lineHint && (n.endLine ?? n.startLine) >= lineHint);
+      matches = containing.length > 0
+        ? containing
+        : [...matches].sort((a, b) => Math.abs(a.startLine - lineHint) - Math.abs(b.startLine - lineHint)).slice(0, 1);
     }
 
     // Single definition — the common case.
@@ -5516,6 +5572,7 @@ export class ToolHandler {
   private matchesSymbol(node: Node, symbol: string): boolean {
     // Simple name match
     if (node.name === symbol) return true;
+    if (node.qualifiedName === symbol) return true;
     // File basename match (e.g., "product-card" matches "product-card.liquid")
     if (node.kind === 'file' && node.name.replace(/\.[^.]+$/, '') === symbol) return true;
 
@@ -5532,8 +5589,17 @@ export class ToolHandler {
     // Stage 1: qualified-name suffix match. The extractor joins the
     // semantic hierarchy with `::`, so `Session.request` and
     // `Session::request` both become `Session::request` here.
+    // 1C metadata uses dotted qualified names (`Catalog.X.Attr`).
     const colonSuffix = parts.join('::');
     if (node.qualifiedName.includes(colonSuffix)) return true;
+    const dottedSuffix = parts.join('.');
+    if (
+      node.qualifiedName === dottedSuffix ||
+      node.qualifiedName.endsWith('.' + dottedSuffix) ||
+      node.qualifiedName.includes('.' + dottedSuffix)
+    ) {
+      return true;
+    }
 
     // Stage 2: file-path containment. Rust modules and Python packages
     // are not in `qualifiedName` — they're encoded in the file path. So
@@ -5554,9 +5620,8 @@ export class ToolHandler {
    * Find ALL definitions matching a name, ranked, so spannercg_node can return
    * every overload instead of guessing one (the wrong guess → a Read). Keepers
    * rank before generated stubs (.pb.go etc.); stable within a group preserves
-   * FTS order. Returns [] when nothing matches; a qualified lookup that finds no
-   * exact match returns [] rather than a misleading fuzzy file hit (#173); a
-   * bare name with no exact match falls back to the single top fuzzy result.
+   * FTS order. Returns [] when nothing matches; a lookup that finds no exact
+   * match returns [] rather than a misleading fuzzy hit.
    */
   private async findSymbolMatches(cg: CodeGraph, symbol: string): Promise<Node[]> {
     const isQualified = /[.\/]|::/.test(symbol);
@@ -5576,9 +5641,9 @@ export class ToolHandler {
       if (folded.length > 0) {
         return [...folded].sort((a, b) => (isGeneratedFile(a.filePath) ? 1 : 0) - (isGeneratedFile(b.filePath) ? 1 : 0));
       }
-      // No exact match — use the single top fuzzy result (e.g. a file basename).
-      const fuzzy = await cg.searchNodes(symbol, { limit: 10 });
-      return fuzzy[0] ? [fuzzy[0].node] : [];
+      // No exact match — a bare name must not fall back to a fuzzy FTS hit.
+      // Agents treat a substitute symbol as a real definition and keep searching.
+      return [];
     }
 
     // Qualified lookup (`Session.request`, `stage_apply::run`): FTS + matchesSymbol.

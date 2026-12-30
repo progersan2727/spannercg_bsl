@@ -207,6 +207,35 @@ export class QueryPool {
     return this.everReady && !this.destroyed;
   }
   private everReady = false;
+  private readyWaiters: Array<(ready: boolean) => void> = [];
+
+  /**
+   * Resolve once a worker has finished its cold start, or when `timeoutMs`
+   * elapses / the pool is destroyed. Used so a long first search can wait
+   * off the event loop instead of running in-process and starving stdin.
+   */
+  waitUntilReady(timeoutMs: number): Promise<boolean> {
+    if (this.ready) return Promise.resolve(true);
+    if (this.destroyed || !this.healthy) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const finish = (ready: boolean): void => {
+        clearTimeout(timer);
+        resolve(ready);
+      };
+      const timer = setTimeout(() => {
+        this.readyWaiters = this.readyWaiters.filter((w) => w !== finish);
+        finish(this.ready);
+      }, timeoutMs);
+      timer.unref?.();
+      this.readyWaiters.push(finish);
+    });
+  }
+
+  private notifyReadyWaiters(): void {
+    const waiters = this.readyWaiters;
+    this.readyWaiters = [];
+    for (const waiter of waiters) waiter(this.ready);
+  }
 
   private spawnOne(): void {
     if (this.destroyed || this.workers.size >= this.maxSize) return;
@@ -229,7 +258,10 @@ export class QueryPool {
     if (m.type === 'ready') {
       this.pendingWorkers.delete(w);
       if (m.ok === false) this.totalCrashes++; // hard open failure
-      else this.everReady = true;
+      else {
+        this.everReady = true;
+        this.notifyReadyWaiters();
+      }
       this.idle.push(w);
       this.drain();
       return;
@@ -286,6 +318,13 @@ export class QueryPool {
       if (!job || job.settled) break;
       const w = this.idle.pop()!;
       this.inflight.set(w, job);
+      // Busy guidance is for a call stuck in the queue, not for a search that
+      // is already running. A full survey of a large repo can take minutes;
+      // aborting it at the 45s MCP-overload timeout would drop a valid answer.
+      if (job.softTimer) {
+        clearTimeout(job.softTimer);
+        job.softTimer = undefined;
+      }
       w.postMessage({ type: 'call', id: job.id, toolName: job.toolName, args: job.args });
     }
   }
@@ -320,6 +359,7 @@ export class QueryPool {
   async destroy(): Promise<void> {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.notifyReadyWaiters();
     const ws = [...this.workers];
     this.workers.clear();
     this.pendingWorkers.clear();

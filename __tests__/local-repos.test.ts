@@ -110,6 +110,17 @@ describe('local repo registry', () => {
     expect(listed.content[0]!.text).toContain('alpha');
   });
 
+  it('keeps a worker projectPath that the main thread already resolved', async () => {
+    const a = tempRepo('alpha');
+    process.env[ENV] = a;
+    process.env[TOOLS] = 'explore,list_repos';
+    const result = await new ToolHandler(null).executeReadTool('spannercg_explore', {
+      query: 'Main',
+      projectPath: a,
+    });
+    expect(result.content[0]!.text).not.toMatch(/Pass `repo`/);
+  });
+
   it('reports indexing separately from ready repositories', async () => {
     const ready = tempRepo('ready-repo');
     const busy = tempRepo('busy-repo');

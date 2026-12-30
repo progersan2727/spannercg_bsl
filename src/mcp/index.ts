@@ -373,11 +373,16 @@ export class MCPServer {
     if (reason && process.env.SPANNERCG_MCP_DEBUG) {
       process.stderr.write(`[SpannerCG MCP] Direct mode: ${reason}.\n`);
     }
-    this.engine = new MCPEngine();
+    this.engine = new MCPEngine({ queryPool: true });
     const transport = new StdioTransport();
     this.session = new MCPSession(transport, this.engine, {
       explicitProjectPath: this.projectPath,
     });
+
+    // Direct mode is what the Docker MCP session uses (`SPANNERCG_NO_DAEMON=1`).
+    // Start the worker pool before the first tools/call so a long explore
+    // cannot pin the stdio event loop.
+    this.engine.ensureQueryPoolStarted();
 
     if (this.projectPath) {
       // Background init so the initialize response stays fast (#172).

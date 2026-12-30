@@ -1054,10 +1054,9 @@ export class ToolHandler {
   // huge repo can't hang the first call (#905); cleared on first await so
   // subsequent calls don't pay any cost.
   private catchUpGate: Promise<void> | null = null;
-  // Optional worker-thread pool for off-loop read-tool dispatch (daemon mode).
-  // When set + healthy, the heavy read tools run on a worker so the daemon's
-  // main loop stays free for the MCP transport under concurrent load. Null in
-  // direct/in-process mode (one client, no concurrency to parallelize).
+  // Optional worker-thread pool for off-loop read-tool dispatch. When set +
+  // healthy, heavy read tools run on a worker so the MCP event loop can keep
+  // reading stdin while a long search is in flight.
   private queryPool: QueryPool | null = null;
 
   constructor(private cg: CodeGraph | null) {}
@@ -1784,27 +1783,27 @@ export class ToolHandler {
       }
 
       // Read tools: off-load the CPU-heavy dispatch to the worker pool when one
-      // is attached, healthy, AND has finished its first cold start (daemon
-      // mode), so the daemon's single event loop stays free for the MCP
-      // transport under concurrent load — otherwise N concurrent explores
-      // serialize AND starve the transport until the whole batch drains
-      // (clients then time out). Before the first worker is warm, calls run
-      // in-process: a call queued behind a cold start sat invisible until the
-      // 45s busy backstop — the daemon's first tool call stalling for however
-      // long a worker spawn takes on a loaded machine (the #662 flake). With
-      // no pool (direct mode) or a degraded one, dispatch runs in-process
-      // exactly as before. Either way the result flows through the
-      // cross-cutting notices — worktree-index mismatch (#155) and per-file
-      // staleness (#403) — which need the watched MAIN instance and so are
-      // always applied here, never in the worker.
-      // Cross-repo calls (a `repo` name, or list_repos) MUST run in-process:
-      // the RepoRouter lives on this main-thread handler, and the pool workers
-      // build their own router-less handlers (E3 / task #54). Everything else
-      // offloads as before.
-      const crossRepo = (typeof args.repo === 'string' && args.repo.trim() !== '') || toolName === 'spannercg_list_repos';
-      const result = (!crossRepo && this.queryPool && this.queryPool.healthy && this.queryPool.ready)
-        ? await this.queryPool.run(toolName, args)
-        : await this.executeReadTool(toolName, args);
+      // is attached and healthy, so the stdio/daemon event loop stays free for
+      // the MCP transport. `node:sqlite` is synchronous: an in-process explore
+      // holds the loop until the search finishes, and later stdin lines
+      // (list_repos, a short query on another repo) wait with it.
+      // Shared-instance `repo` calls stay in-process: the RepoRouter lives on
+      // this main-thread handler, and pool workers have no router. Local
+      // mounted repos are different — `routeLocalRepoCall` already turned
+      // `repo` into `projectPath`, which a worker can open on its own.
+      // If the pool is still warming, wait asynchronously rather than running
+      // the first long search in-process (that wait does not block stdin).
+      const registryCrossRepo = !localReposConfigured()
+        && ((typeof args.repo === 'string' && args.repo.trim() !== '') || toolName === 'spannercg_list_repos');
+      let result: ToolResult;
+      if (!registryCrossRepo && this.queryPool && this.queryPool.healthy) {
+        if (!this.queryPool.ready) await this.queryPool.waitUntilReady(90_000);
+        result = (this.queryPool.healthy && this.queryPool.ready)
+          ? await this.queryPool.run(toolName, args)
+          : await this.executeReadTool(toolName, args);
+      } else {
+        result = await this.executeReadTool(toolName, args);
+      }
       const withWorktree = await this.withWorktreeNotice(result, args.projectPath as string | undefined);
       return await this.withStalenessNotice(withWorktree, args.projectPath as string | undefined);
     } catch (err) {
@@ -1861,6 +1860,12 @@ export class ToolHandler {
    */
   async executeReadTool(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
     try {
+      if (localReposConfigured()) {
+        const routed = this.routeLocalRepoCall(toolName, args);
+        if ('result' in routed) return routed.result;
+        args = routed.args;
+        if (toolName === 'spannercg_list_repos') return this.handleLocalListRepos();
+      }
       return await this.dispatchTool(toolName, args);
     } catch (err) {
       if (err instanceof NotIndexedError) {
@@ -1931,7 +1936,12 @@ export class ToolHandler {
       return { result: this.textResult(err instanceof Error ? err.message : String(err)) };
     }
     const repo = typeof args.repo === 'string' ? args.repo.trim() : '';
-    if (!repo) return { result: this.textResult(localRepoRequiredMessage(repos)) };
+    // The main thread converts `repo` to `projectPath` before handing the call
+    // to a worker. A second pass on the worker must keep that resolved path.
+    if (!repo) {
+      if (typeof args.projectPath === 'string' && args.projectPath.trim() !== '') return { args };
+      return { result: this.textResult(localRepoRequiredMessage(repos)) };
+    }
     const resolved = resolveLocalRepo(repo);
     if (!resolved) return { result: this.textResult(localRepoUnknownMessage(repo, repos)) };
     if (resolved.status !== 'ready') {

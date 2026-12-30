@@ -160,13 +160,28 @@ describe('QueryPool', () => {
     await pool.destroy();
   });
 
-  it('graceful backstop: a call that can\'t be served in time gets success-shaped busy guidance', async () => {
-    // 1 worker, every call hangs; soft-timeout small → the caller gets guidance,
-    // never a hard error, never a hang.
+  it('graceful backstop: a queued call that can\'t be served in time gets success-shaped busy guidance', async () => {
+    // 1 worker, every call hangs. The in-flight search must keep running (a
+    // large-repo survey can take minutes). The NEXT call, stuck in the queue,
+    // gets success-shaped busy guidance instead of hanging.
     const pool = new QueryPool({ root: '/x', size: 1, softTimeoutMs: 60, createWorker: () => new FakeWorker(() => ({ hang: true })) });
-    const res = await pool.run('spannercg_explore', { query: 'q' });
+    await sleep(5);
+    const inflight = pool.run('spannercg_explore', { query: 'q' });
+    await sleep(20);
+    const queued = pool.run('spannercg_explore', { query: 'q2' });
+    const res = await queued;
     expect(res.isError).toBeFalsy();            // NOT an error (abandonment rule)
     expect(res.content[0].text).toMatch(/busy|retry/i);
+    await pool.destroy();
+    const hung = await inflight;
+    expect(hung.isError).toBe(true);
+  });
+
+  it('waitUntilReady resolves after the first worker handshake', async () => {
+    const pool = new QueryPool({ root: '/x', size: 1, createWorker: () => new FakeWorker((m) => ({ result: ok(`r:${m.toolName}`) })) });
+    expect(pool.ready).toBe(false);
+    await expect(pool.waitUntilReady(1000)).resolves.toBe(true);
+    expect(pool.ready).toBe(true);
     await pool.destroy();
   });
 

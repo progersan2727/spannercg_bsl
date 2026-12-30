@@ -70,10 +70,15 @@ if (parentPort) {
       handler = new (loadToolHandler())(cg);
     } catch (err) {
       initError = err instanceof Error ? err.message : String(err);
+      // Local multi-repo mode opens each mounted graph by `projectPath` on the
+      // call itself. A missing default root must not take the worker down:
+      // the main thread still needs this thread so a long search cannot stall
+      // stdin.
+      handler = new (loadToolHandler())(null);
     }
     // Tell the pool we're up. `ok:false` lets the pool count a hard open failure
     // against its crash budget (→ fall back to in-process) without hanging.
-    port.postMessage({ type: 'ready', ok: initError === null, error: initError });
+    port.postMessage({ type: 'ready', ok: handler !== null, error: initError });
   })();
 
   port.on('message', (msg: CallMessage) => {

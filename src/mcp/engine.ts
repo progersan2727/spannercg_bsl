@@ -28,6 +28,7 @@ import { QueryPool, resolvePoolSize } from './query-pool';
 import { RepoRouter } from './repo-router';
 import { clearAttachCaches, resolveRegistryCoords } from '../db/attach-resolver';
 import { globalConfigPath } from '../setup/global-config';
+import { listLocalRepos, localReposConfigured } from '../local-repos';
 
 // Lazy-load the heavy SpannerCG chain (sqlite + query/graph/context layers) OFF
 // the MCP startup path. It's only needed once a tool actually opens a project —
@@ -46,12 +47,10 @@ export interface MCPEngineOptions {
    */
   watch?: boolean;
   /**
-   * Whether to off-load read-tool dispatch to a worker-thread pool. Only the
-   * SHARED daemon wants this — it serves many concurrent clients on one event
-   * loop, so without a pool concurrent explores serialize and starve the MCP
-   * transport. Direct mode (one stdio client, no concurrency) leaves it off so a
-   * single call never pays a worker round-trip. `SPANNERCG_QUERY_POOL_SIZE=0`
-   * disables it even in daemon mode.
+   * Whether to off-load read-tool dispatch to a worker-thread pool. The shared
+   * daemon and the direct stdio session both need this: `node:sqlite` is
+   * synchronous, so a long explore holds the event loop and stdin is not read
+   * until the search finishes. `SPANNERCG_QUERY_POOL_SIZE=0` disables the pool.
    */
   queryPool?: boolean;
 }
@@ -86,18 +85,21 @@ export class MCPEngine {
   }
 
   /**
-   * Start the worker-thread query pool once a default project is open (daemon
-   * mode only; honors `SPANNERCG_QUERY_POOL_SIZE`). Idempotent and best-effort:
-   * if workers can't spawn on this platform the ToolHandler keeps serving reads
-   * in-process, so the pool can only help, never break, tool calls.
+   * Start the worker-thread query pool once a default project is open, or as
+   * soon as local mounted repos are known. Honors `SPANNERCG_QUERY_POOL_SIZE`.
+   * Idempotent and best-effort: if workers can't spawn the ToolHandler keeps
+   * serving reads in-process, so the pool can only help, never break, calls.
    */
   private maybeStartPool(root: string): void {
     if (!this.opts.queryPool || this.queryPool || this.closed) return;
-    const size = resolvePoolSize(process.env.SPANNERCG_QUERY_POOL_SIZE, os.cpus().length);
+    let size = resolvePoolSize(process.env.SPANNERCG_QUERY_POOL_SIZE, os.cpus().length);
     if (size <= 0) {
       process.stderr.write('[SpannerCG MCP] Query pool disabled (SPANNERCG_QUERY_POOL_SIZE=0); serving reads in-process.\n');
       return;
     }
+    // One worker runs the long search; a second answers a concurrent query
+    // against another ready repo in the same stdio session.
+    if (localReposConfigured() && size < 2) size = 2;
     try {
       this.queryPool = new QueryPool({ root, size });
       this.toolHandler.setQueryPool(this.queryPool);
@@ -106,6 +108,24 @@ export class MCPEngine {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[SpannerCG MCP] Query pool unavailable (${msg}); serving reads in-process.\n`);
       this.queryPool = null;
+    }
+  }
+
+  /**
+   * Local multi-repo MCP never opens a default project (`serve --mcp` without
+   * `--path`), so the pool would otherwise never start. Pick a ready mount as
+   * the worker root and spawn immediately.
+   */
+  ensureQueryPoolStarted(): void {
+    if (!this.opts.queryPool || this.queryPool || this.closed) return;
+    if (!localReposConfigured()) return;
+    try {
+      const repos = listLocalRepos();
+      const root = repos.find((repo) => repo.status === 'ready')?.path ?? repos[0]?.path;
+      if (root) this.maybeStartPool(root);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[SpannerCG MCP] Query pool not started (${msg}).\n`);
     }
   }
 
@@ -202,7 +222,10 @@ export class MCPEngine {
     if (this.toolHandler.hasDefaultCodeGraph()) return;
     this.toolHandler.setDefaultProjectHint(searchFrom);
     const resolvedRoot = findNearestCodeGraphRoot(searchFrom);
-    if (!resolvedRoot) return;
+    if (!resolvedRoot) {
+      this.ensureQueryPoolStarted();
+      return;
+    }
     try {
       // Close any previously failed instance to avoid leaking resources.
       if (this.cg) {
@@ -296,6 +319,7 @@ export class MCPEngine {
       // case. Without this the daemon returned "not bound to a shared instance"
       // while the in-process path (which always resolves coords) worked.
       this.configureRepoRouter(searchFrom);
+      this.ensureQueryPoolStarted();
       return;
     }
 
